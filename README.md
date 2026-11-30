@@ -84,12 +84,23 @@ The plan uses the usual crates.io baselines. Pass `--update-crates-index` to
 refresh them. Dependencies being released together use their exact rehearsal
 versions from the local registry. Other dependencies keep their configured sources.
 
-For example, start [Kellnr](https://kellnr.io/) in a separate terminal and stop it
-with Ctrl-C.
+Kellnr requires a token to publish. For a local rehearsal, allow anonymous reads
+and bind the registry to loopback. Run this in a separate terminal with a fresh
+data directory. Copy the printed token for Cargo and stop Kellnr with Ctrl-C
+when you're done. [Kellnr documentation](https://kellnr.io/documentation)
 
 ```sh
-kellnr start --registry-data-dir /path/to/rehearsals --local-ip 127.0.0.1
+token=$(openssl rand -hex 32)
+printf '%s\n' "$token"
+KELLNR_SETUP__ADMIN_TOKEN="$token" kellnr start \
+  --registry-data-dir /path/to/rehearsals \
+  --local-ip 127.0.0.1 --origin-hostname 127.0.0.1 \
+  --registry-auth-required false
 ```
+
+Kellnr uses `KELLNR_SETUP__ADMIN_TOKEN` only when it creates the admin account.
+For an existing data directory, sign in to the Kellnr web UI and create a token
+under **Settings → Tokens** using an account with publish access.
 
 Configure the named registry in your Cargo home so the release workspace and any
 consumer can see it.
@@ -101,9 +112,11 @@ index = "sparse+http://127.0.0.1:8000/api/v1/crates/"
 credential-provider = "cargo:token"
 ```
 
-Use `cargo login --registry rehearsal` with a token from the registry, then run
-the rehearsal. The sparse index and its configured publish API must both use
-loopback addresses. The index must serve `config.json` without authentication.
+Run `cargo login --registry rehearsal` in the release terminal and paste the
+token when prompted. For a one-off run or CI, set
+`CARGO_REGISTRIES_REHEARSAL_TOKEN` in the environment instead. The sparse index
+and its configured publish API must both use loopback addresses. The index must
+serve `config.json` without authentication.
 
 In a separate consumer project, merge the printed Cargo configuration into
 `.cargo/config.toml`, then add the exact uploaded version and build it. The
@@ -120,6 +133,11 @@ versions that already exist there. To rehearse the same versions again, start a
 registry with a fresh data directory and a different index URL so Cargo uses a
 fresh cache for those versions. Set Kellnr's `--local-port` and `--origin-port`
 to the new port and update `registries.rehearsal.index` accordingly.
+
+To include the publish-and-consume journey test against your running registry,
+set `CARGO_REGISTRIES_REHEARSAL_INDEX` to its sparse index URL and
+`CARGO_REGISTRIES_REHEARSAL_TOKEN` to a publish token before running `just ci-test`.
+The test uses unique fixture crate names for each run.
 
 ### Parallel experimental releases
 
