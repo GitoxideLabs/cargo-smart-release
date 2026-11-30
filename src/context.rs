@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use cargo_metadata::{
     camino::{Utf8Path, Utf8PathBuf},
     Metadata, Package,
@@ -14,6 +16,7 @@ pub struct Context {
     pub history: Option<crate::commit::History>,
     pub bump: BumpSpec,
     pub bump_dependencies: BumpSpec,
+    pub(crate) rehearsal_target_dir: Option<Utf8PathBuf>,
 }
 
 impl Context {
@@ -23,8 +26,31 @@ impl Context {
         bump: BumpSpec,
         bump_dependencies: BumpSpec,
     ) -> anyhow::Result<Self> {
-        let meta = cargo_metadata::MetadataCommand::new().exec()?;
-        Self::with_metadata(meta, crate_names, force_history_segmentation, bump, bump_dependencies)
+        Self::new_in(
+            crate_names,
+            force_history_segmentation,
+            bump,
+            bump_dependencies,
+            &std::env::current_dir()?,
+        )
+    }
+
+    pub(crate) fn new_in(
+        crate_names: Vec<String>,
+        force_history_segmentation: bool,
+        bump: BumpSpec,
+        bump_dependencies: BumpSpec,
+        directory: &Path,
+    ) -> anyhow::Result<Self> {
+        let meta = cargo_metadata::MetadataCommand::new().current_dir(directory).exec()?;
+        Self::with_metadata(
+            meta,
+            crate_names,
+            force_history_segmentation,
+            bump,
+            bump_dependencies,
+            directory,
+        )
     }
 
     pub(crate) fn with_metadata(
@@ -33,6 +59,7 @@ impl Context {
         force_history_segmentation: bool,
         bump: BumpSpec,
         bump_dependencies: BumpSpec,
+        directory: &Path,
     ) -> anyhow::Result<Self> {
         let root = meta.workspace_root.clone();
         let repo = gix::discover(&root)?;
@@ -46,11 +73,12 @@ impl Context {
             root,
             repo,
             meta,
-            crate_names: fill_in_root_crate_if_needed(crate_names)?,
+            crate_names: fill_in_root_crate_if_needed(crate_names, directory)?,
             crates_index,
             history,
             bump,
             bump_dependencies,
+            rehearsal_target_dir: None,
         })
     }
 
@@ -76,9 +104,8 @@ impl Context {
     }
 }
 
-fn fill_in_root_crate_if_needed(crate_names: Vec<String>) -> anyhow::Result<Vec<String>> {
+fn fill_in_root_crate_if_needed(crate_names: Vec<String>, current_dir: &Path) -> anyhow::Result<Vec<String>> {
     Ok(if crate_names.is_empty() {
-        let current_dir = std::env::current_dir()?;
         let manifest = current_dir.join("Cargo.toml");
         let dir_name = current_dir
             .file_name()

@@ -13,14 +13,15 @@ use crate::utils::will;
 pub(in crate::command::release_impl) fn publish_crate(
     publishee: &Package,
     manifest_path: &Path,
-    staged: bool,
+    directory: &Path,
     experimental: bool,
     prevent_default_members: bool,
-    dry_run_config: Option<&Path>,
+    publish_config: Option<&Path>,
     Options {
         skip_publish,
         dry_run,
         dry_run_cargo_publish,
+        dry_run_registry,
         allow_dirty,
         no_verify,
         verbose,
@@ -35,10 +36,10 @@ pub(in crate::command::release_impl) fn publish_crate(
     }
     let max_attempts = 3;
     let uses_cargo_dry_run = dry_run && dry_run_cargo_publish;
-    let cargo_must_run = !dry_run || uses_cargo_dry_run;
+    let cargo_must_run = !dry_run || uses_cargo_dry_run || dry_run_registry.is_some();
     let docs_args = if !publish_uses_docs_rs_metadata {
         Vec::new()
-    } else if staged {
+    } else if publishee.manifest_path.as_std_path() != manifest_path {
         let manifest = cargo_toml::Manifest::from_path(manifest_path)?;
         let metadata = manifest.package.and_then(|package| package.metadata);
         docs_rs_metadata_publish_args_from_value(&publishee.name, &serde_json::to_value(metadata)?)?
@@ -47,9 +48,9 @@ pub(in crate::command::release_impl) fn publish_crate(
     };
     for attempt in 1..=max_attempts {
         let mut c = Command::new("cargo");
-        c.arg("publish");
+        c.current_dir(directory).arg("publish");
 
-        if let Some(ref registry) = registry {
+        if let Some(registry) = dry_run_registry.as_ref().or(registry.as_ref()) {
             c.arg("--registry").arg(registry);
         }
         if let Some(ref target) = target {
@@ -68,9 +69,15 @@ pub(in crate::command::release_impl) fn publish_crate(
         }
         if uses_cargo_dry_run {
             c.arg("--dry-run");
-            if let Some(config) = dry_run_config {
-                c.arg("--config").arg(config);
-            }
+        }
+        if let Some(config) = publish_config {
+            c.arg("--config").arg(config);
+        }
+        if dry_run_registry.is_some() {
+            let target_dir = manifest_path.with_file_name("target");
+            c.env("CARGO_BUILD_BUILD_DIR", &target_dir)
+                .arg("--target-dir")
+                .arg(target_dir);
         }
         c.arg("--manifest-path").arg(manifest_path);
         if prevent_default_members {
@@ -120,14 +127,12 @@ pub(super) fn dry_run_patches<'a>(
     Ok(Some(path))
 }
 
-pub fn refresh_lock_file() -> anyhow::Result<()> {
-    cargo_metadata::MetadataCommand::new().exec()?;
+pub(super) fn refresh_lock_file(directory: &Path) -> anyhow::Result<()> {
+    cargo_metadata::MetadataCommand::new().current_dir(directory).exec()?;
     Ok(())
 }
 
 pub(super) fn default_registry() -> anyhow::Result<Option<String>> {
-    use anyhow::Context as _;
-
     if let Some(registry) = std::env::var_os("CARGO_REGISTRY_DEFAULT") {
         return Ok(Some(
             registry
@@ -135,6 +140,12 @@ pub(super) fn default_registry() -> anyhow::Result<Option<String>> {
                 .map_err(|_| anyhow::anyhow!("CARGO_REGISTRY_DEFAULT must be UTF-8"))?,
         ));
     }
+    config_string(&["registry", "default"])
+}
+
+pub(super) fn config_string(keys: &[&str]) -> anyhow::Result<Option<String>> {
+    use anyhow::Context as _;
+
     let cwd = std::env::current_dir()?;
     let cargo_home = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
@@ -151,11 +162,13 @@ pub(super) fn default_registry() -> anyhow::Result<Option<String>> {
             let config = source
                 .parse::<toml_edit::DocumentMut>()
                 .with_context(|| format!("Invalid Cargo config {}", path.display()))?;
-            if let Some(registry) = config.get("registry").and_then(|registry| registry.get("default")) {
+            let item = keys
+                .split_first()
+                .and_then(|(first, rest)| rest.iter().try_fold(config.get(first)?, |table, key| table.get(key)));
+            if let Some(item) = item {
                 return Ok(Some(
-                    registry
-                        .as_str()
-                        .with_context(|| format!("registry.default in {} must be a string", path.display()))?
+                    item.as_str()
+                        .with_context(|| format!("{} in {} must be a string", keys.join("."), path.display()))?
                         .to_owned(),
                 ));
             }

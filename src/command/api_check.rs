@@ -22,6 +22,7 @@ pub fn release_plan(
         false,
         bump,
         bump_dependencies,
+        &std::env::current_dir()?,
     )?;
     let mut checks = Checks::new(&ctx, opts.allow_auto_publish_of_stable_crates, false)?;
     for name in &ctx.crate_names {

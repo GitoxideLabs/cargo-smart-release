@@ -73,6 +73,54 @@ release detection, changelog history, and API baselines.
 
 There are various other options that shouldn't be needed in the common case, use `cargo smart-release --help` to see them.
 
+### Rehearse a release against a local registry
+
+Use `cargo smart-release --dry-run-registry rehearsal <crate>` to publish the
+planned versions, including experimental companions, to a running local Cargo
+registry. Smart-release prepares the release in a temporary checkout. It applies
+manifest and changelog updates there, runs the usual API checks and Cargo
+verification, and skips release commits, tags, pushes, and GitHub releases.
+The plan uses the usual crates.io baselines. Pass `--update-crates-index` to
+refresh them. Dependencies being released together use their exact rehearsal
+versions from the local registry. Other dependencies keep their configured sources.
+
+For example, start [Kellnr](https://kellnr.io/) in a separate terminal and stop it
+with Ctrl-C.
+
+```sh
+kellnr start --registry-data-dir /path/to/rehearsals --local-ip 127.0.0.1
+```
+
+Configure the named registry in your Cargo home so the release workspace and any
+consumer can see it.
+
+```toml
+# ~/.cargo/config.toml
+[registries.rehearsal]
+index = "sparse+http://127.0.0.1:8000/api/v1/crates/"
+credential-provider = "cargo:token"
+```
+
+Use `cargo login --registry rehearsal` with a token from the registry, then run
+the rehearsal. The sparse index and its configured publish API must both use
+loopback addresses. The index must serve `config.json` without authentication.
+
+In a separate consumer project, merge the printed Cargo configuration into
+`.cargo/config.toml`, then add the exact uploaded version and build it. The
+`[patch.crates-io]` entries let crates.io dependencies use the rehearsal versions
+too, so Cargo can share a crate across both dependency paths.
+
+```sh
+cargo add --registry rehearsal 'your-crate@=1.2.3'
+cargo check
+```
+
+The registry keeps successful uploads even if a later upload fails. Cargo rejects
+versions that already exist there. To rehearse the same versions again, start a
+registry with a fresh data directory and a different index URL so Cargo uses a
+fresh cache for those versions. Set Kellnr's `--local-port` and `--origin-port`
+to the new port and update `registries.rehearsal.index` accordingly.
+
 ### Parallel experimental releases
 
 A crate with a planned major-positive version and an `unstable` Cargo feature is
@@ -87,8 +135,8 @@ rewrites paths requesting experimental features to the companion version in
 the published manifest. Use `package.metadata.smart-release.unstable-features`
 to declare additional experimental features that should be absent in the stable
 package, including when the crate has no API checker. Routing and upload order
-are checked before the release commit. Companion publication requires crates.io
-as the effective Cargo registry.
+are checked before the release commit. Companion publication uses crates.io in
+production and the selected local registry during a rehearsal.
 
 The stable tags point to the release commit. Smart-release prepares one child
 commit with the companion manifests at their original paths and publishes from

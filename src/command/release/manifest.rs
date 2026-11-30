@@ -217,6 +217,7 @@ fn commit_locks_and_generate_bail_message(
     prepare_only_empty_changelogs: bool,
     Options {
         dry_run,
+        dry_run_registry,
         skip_publish,
         allow_fully_generated_changelogs,
         allow_empty_release_message,
@@ -226,7 +227,7 @@ fn commit_locks_and_generate_bail_message(
     let should_write_changelog =
         |idx: usize| !prepare_only_empty_changelogs || changelog_ids_with_statistical_segments_only.contains(&idx);
     let mut changelog_paths = Vec::new();
-    let bail_message = if !dry_run {
+    let bail_message = if !dry_run || dry_run_registry.is_some() {
         let mut packages_whose_changelogs_need_edits = None;
         let mut packages_which_might_be_fully_generated = None;
         for (idx, (package, _, lock)) in pending_changelogs.into_iter().enumerate() {
@@ -252,7 +253,7 @@ fn commit_locks_and_generate_bail_message(
         }
         // This is dangerous as incompatibilities can happen here, leaving the working tree dirty.
         // For now, we leave it that way without auto-restoring originals to facilitate debugging.
-        cargo::refresh_lock_file()?;
+        cargo::refresh_lock_file(&ctx.directory)?;
 
         if let Some(logs) = packages_whose_changelogs_need_edits {
             let names_of_crates_in_need_of_changelog_entry =

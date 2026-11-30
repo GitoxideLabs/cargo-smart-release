@@ -145,7 +145,7 @@ fn assure_working_tree_is_unchanged(options: Options) -> anyhow::Result<()> {
     if options.allow_dirty {
         Ok(())
     } else {
-        crate::git::assure_clean_working_tree().or_else(|err|
+        crate::git::assure_clean_working_tree(&std::env::current_dir()?).or_else(|err|
         if options.dry_run {
             log::warn!("The working tree has changes which will prevent changelog updates with --write unless --allow-dirty is also specified. The latter isn't recommended.");
             Ok(())

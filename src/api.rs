@@ -268,12 +268,12 @@ impl<'meta> Checks<'meta> {
                         unstable_features.join(", ")
                     );
                     (|| {
-                        let mut child = Command::new(&policy.command[0])
-                            .args(&policy.command[1..])
-                            .current_dir(&ctx.root)
-                            .stdin(Stdio::piped())
-                            .spawn()
-                            .context("Could not start API checker")?;
+                        let mut command = Command::new(&policy.command[0]);
+                        command.args(&policy.command[1..]).current_dir(&ctx.root).stdin(Stdio::piped());
+                        if let Some(target) = &ctx.rehearsal_target_dir {
+                            command.env("CARGO_TARGET_DIR", target).env("CARGO_BUILD_BUILD_DIR", target);
+                        }
+                        let mut child = command.spawn().context("Could not start API checker")?;
                         let input_result = child
                             .stdin
                             .take()

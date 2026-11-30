@@ -90,8 +90,9 @@ pub(crate) fn top_level_package_changed(
     package_entries(current_tree) != package_entries(previous_tree.unwrap_or_default())
 }
 
-pub fn assure_clean_working_tree() -> anyhow::Result<()> {
+pub fn assure_clean_working_tree(directory: &std::path::Path) -> anyhow::Result<()> {
     let tracked_changed = !Command::new(gix::path::env::exe_invocation())
+        .current_dir(directory)
         .arg("diff")
         .arg("HEAD")
         .arg("--exit-code")
@@ -103,6 +104,7 @@ pub fn assure_clean_working_tree() -> anyhow::Result<()> {
     }
 
     let untracked = Command::new(gix::path::env::exe_invocation())
+        .current_dir(directory)
         .arg("ls-files")
         .arg("--exclude-standard")
         .arg("--others")
