@@ -108,15 +108,11 @@ fn release_depth_first(ctx: Context, opts: Options) -> anyhow::Result<()> {
         return Ok(());
     }
     let mut checks = crate::api::Checks::new(&ctx.base, opts.allow_auto_publish_of_stable_crates, opts.skip_api_check)?;
-    let crates = {
-        traverse::dependencies_with_checks(&ctx.base, opts.clone().into(), &mut checks)
-            .and_then(|crates| {
-                traverse::assure_crates_index_is_uptodate(crates, &ctx.base, opts.clone().into(), &mut checks)
-            })
-            .and_then(|crates| {
-                present_and_validate_dependencies(&crates, &ctx, opts.verbose, opts.dry_run).map(|_| crates)
-            })?
-    };
+    let traversal = opts.clone().into();
+    let crates = traverse::dependencies_with_checks(&ctx.base, traversal, &mut checks)?;
+    let crates = traverse::assure_crates_index_is_uptodate(crates, &ctx.base, traversal, &mut checks)?;
+    report_stable_breaking_changes(&crates, &ctx.base, opts.dry_run, &checks)?;
+    present_and_validate_dependencies(&crates, &ctx, opts.verbose, opts.dry_run)?;
 
     assure_working_tree_is_unchanged(opts.clone())?;
     perform_release(&ctx, opts, &crates)?;
@@ -131,7 +127,6 @@ fn present_and_validate_dependencies(
     dry_run: bool,
 ) -> anyhow::Result<()> {
     use dependency::Kind;
-    report_stable_breaking_changes(crates, &ctx.base, dry_run)?;
     let all_skipped: Vec<_> = crates
         .iter()
         .filter_map(|dep| match &dep.mode {
@@ -394,6 +389,7 @@ fn report_stable_breaking_changes(
     crates: &[Dependency<'_>],
     ctx: &crate::Context,
     dry_run: bool,
+    checks: &crate::api::Checks<'_>,
 ) -> anyhow::Result<()> {
     let mut entries = Vec::new();
     for dep in crates.iter().filter(|dep| dep.package.version.major >= 1) {
@@ -430,7 +426,7 @@ fn report_stable_breaking_changes(
             }
         }
         let bump_spec = version::select_publishee_bump_spec(&dep.package.name, ctx);
-        if matches!(bump_spec, BumpSpec::Auto) {
+        if matches!(bump_spec, BumpSpec::Auto) && !checks.checks_stable_api(dep.package) {
             if let Some(history) = &ctx.history {
                 for segment in crate::git::history::crate_ref_segments(
                     dep.package,

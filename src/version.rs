@@ -96,51 +96,8 @@ pub(crate) fn bump_package_with_spec(
     bump_when_needed: bool,
 ) -> anyhow::Result<Bump> {
     let mut v = package.version.clone();
-    use BumpSpec::*;
-    let package_version_must_be_breaking = match bump_spec {
-        Major | Minor | Patch => bump_major_minor_patch(&mut v, bump_spec),
-        Keep => false,
-        Auto => {
-            use anyhow::Context;
-            let segments = crate::git::history::crate_ref_segments(
-                package,
-                ctx,
-                ctx.history
-                    .as_ref()
-                    .context("Automatic version bumps require Git history")?,
-                crate::git::history::SegmentScope::Unreleased,
-            )?;
-            assert_eq!(
-                segments.len(),
-                1,
-                "there should be exactly one section, the 'unreleased' one"
-            );
-            let unreleased = &segments[0];
-            if unreleased.history.is_empty() {
-                false
-            } else if unreleased.history.iter().any(|item| item.message.breaking) {
-                let is_breaking = if is_pre_release(&v) {
-                    bump_major_minor_patch(&mut v, Minor)
-                } else {
-                    bump_major_minor_patch(&mut v, Major)
-                };
-                assert!(is_breaking, "BUG: breaking changes are…breaking :D");
-                is_breaking
-            } else if unreleased.history.iter().any(|item| item.message.kind == Some("feat")) {
-                let is_breaking = if is_pre_release(&v) {
-                    bump_major_minor_patch(&mut v, Patch)
-                } else {
-                    bump_major_minor_patch(&mut v, Minor)
-                };
-                assert!(!is_breaking, "BUG: new features are never breaking");
-                is_breaking
-            } else {
-                let is_breaking = bump_major_minor_patch(&mut v, Patch);
-                assert!(!is_breaking, "BUG: patch releases are never breaking");
-                false
-            }
-        }
-    };
+    let package_version_must_be_breaking =
+        !matches!(bump_spec, BumpSpec::Keep) && bump_major_minor_patch(&mut v, bump_spec);
     let desired_release = v;
     let (latest_release, next_release) = match ctx.crates_index.crate_(&package.name)? {
         Some(published_crate) => {
@@ -180,9 +137,42 @@ pub(crate) fn bump_package_with_spec(
     })
 }
 
-pub(crate) fn bump_package(package: &Package, ctx: &Context, bump_when_needed: bool) -> anyhow::Result<Bump> {
-    let bump_spec = select_publishee_bump_spec(&package.name, ctx);
-    bump_package_with_spec(package, bump_spec, ctx, bump_when_needed)
+pub(crate) fn bump_package(
+    package: &Package,
+    ctx: &Context,
+    bump_when_needed: bool,
+    checks: &crate::api::Checks<'_>,
+) -> anyhow::Result<Bump> {
+    use anyhow::Context as _;
+    use BumpSpec::*;
+
+    let mut spec = select_publishee_bump_spec(&package.name, ctx);
+    if matches!(spec, Auto) {
+        let segments = crate::git::history::crate_ref_segments(
+            package,
+            ctx,
+            ctx.history
+                .as_ref()
+                .context("Automatic version bumps require Git history")?,
+            crate::git::history::SegmentScope::Unreleased,
+        )?;
+        assert_eq!(segments.len(), 1, "expected exactly one unreleased section");
+        let history = &segments[0].history;
+        spec = if history.is_empty() {
+            Keep
+        } else if !checks.checks_stable_api(package) && history.iter().any(|item| item.message.breaking) {
+            if is_pre_release(&package.version) {
+                Minor
+            } else {
+                Major
+            }
+        } else if !is_pre_release(&package.version) && history.iter().any(|item| item.message.kind == Some("feat")) {
+            Minor
+        } else {
+            Patch
+        };
+    }
+    bump_package_with_spec(package, spec, ctx, bump_when_needed)
 }
 
 pub(crate) fn is_pre_release(semver: &Version) -> bool {

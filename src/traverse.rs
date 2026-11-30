@@ -188,70 +188,16 @@ pub fn assure_crates_index_is_uptodate<'meta>(
 
 pub fn dependencies_with_checks<'meta>(
     ctx: &'meta Context,
-    Options {
+    options: Options,
+    checks: &mut Checks<'meta>,
+) -> anyhow::Result<Vec<Dependency<'meta>>> {
+    let Options {
         allow_auto_publish_of_stable_crates,
         bump_when_needed,
         isolate_dependencies_from_breaking_changes,
-        traverse_graph,
         ..
-    }: Options,
-    checks: &mut Checks<'meta>,
-) -> anyhow::Result<Vec<Dependency<'meta>>> {
-    let mut seen = BTreeSet::new();
-    let mut crates = Vec::new();
-    for crate_name in &ctx.crate_names {
-        let mut crates_this_round = Vec::new();
-        let package = package_by_name(&ctx.meta, crate_name)?;
-        if seen.contains(&&package.id) {
-            continue;
-        }
-        if traverse_graph {
-            depth_first_traversal(
-                ctx,
-                &mut seen,
-                &mut crates_this_round,
-                package,
-                allow_auto_publish_of_stable_crates,
-                bump_when_needed,
-            )?;
-        }
-
-        match git::change_since_last_release(package, ctx)? {
-            Some(user_package_change) => {
-                crates_this_round.push(Dependency {
-                    package,
-                    kind: dependency::Kind::UserSelection,
-                    mode: if package_may_be_published(package) {
-                        dependency::Mode::ToBePublished {
-                            adjustment: VersionAdjustment::Changed {
-                                change: Some(user_package_change),
-                                bump: version::bump_package(package, ctx, bump_when_needed)?,
-                            },
-                        }
-                    } else {
-                        dependency::Mode::NotForPublishing {
-                            reason: dependency::NoPublishReason::PublishDisabledInManifest,
-                            adjustment: None,
-                        }
-                    },
-                });
-                seen.insert(&package.id);
-            }
-            None => {
-                crates_this_round.push(Dependency {
-                    package,
-                    kind: dependency::Kind::UserSelection,
-                    mode: dependency::Mode::NotForPublishing {
-                        reason: dependency::NoPublishReason::Unchanged,
-                        adjustment: None,
-                    },
-                });
-            }
-        }
-        merge_crates(&mut crates, crates_this_round);
-    }
-
-    let original = crates;
+    } = options;
+    let mut original = initial_candidates(ctx, options, checks)?;
     loop {
         let mut crates = original.clone();
         for id in &checks.incompatible {
@@ -352,11 +298,83 @@ pub fn dependencies_with_checks<'meta>(
                 break;
             }
         }
-        adjust_workspace_crates_depending_on_adjusted_crates(ctx, &mut crates, bump_when_needed)?;
+        adjust_workspace_crates_depending_on_adjusted_crates(ctx, &mut crates, bump_when_needed, checks)?;
+        let skipped_stable_checks = checks.skipped_stable_checks();
         if !checks.verify(ctx, &crates)? {
             return Ok(crates);
         }
+        if checks.skipped_stable_checks() != skipped_stable_checks {
+            // An unavailable stable check restores the conventional commit fallback.
+            original = initial_candidates(ctx, options, checks)?;
+        }
     }
+}
+
+fn initial_candidates<'meta>(
+    ctx: &'meta Context,
+    Options {
+        allow_auto_publish_of_stable_crates,
+        bump_when_needed,
+        traverse_graph,
+        ..
+    }: Options,
+    checks: &Checks<'meta>,
+) -> anyhow::Result<Vec<Dependency<'meta>>> {
+    let mut seen = BTreeSet::new();
+    let mut crates = Vec::new();
+    for crate_name in &ctx.crate_names {
+        let mut crates_this_round = Vec::new();
+        let package = package_by_name(&ctx.meta, crate_name)?;
+        if seen.contains(&&package.id) {
+            continue;
+        }
+        if traverse_graph {
+            depth_first_traversal(
+                ctx,
+                &mut seen,
+                &mut crates_this_round,
+                package,
+                allow_auto_publish_of_stable_crates,
+                bump_when_needed,
+                checks,
+            )?;
+        }
+
+        match git::change_since_last_release(package, ctx)? {
+            Some(user_package_change) => {
+                crates_this_round.push(Dependency {
+                    package,
+                    kind: dependency::Kind::UserSelection,
+                    mode: if package_may_be_published(package) {
+                        dependency::Mode::ToBePublished {
+                            adjustment: VersionAdjustment::Changed {
+                                change: Some(user_package_change),
+                                bump: version::bump_package(package, ctx, bump_when_needed, checks)?,
+                            },
+                        }
+                    } else {
+                        dependency::Mode::NotForPublishing {
+                            reason: dependency::NoPublishReason::PublishDisabledInManifest,
+                            adjustment: None,
+                        }
+                    },
+                });
+                seen.insert(&package.id);
+            }
+            None => {
+                crates_this_round.push(Dependency {
+                    package,
+                    kind: dependency::Kind::UserSelection,
+                    mode: dependency::Mode::NotForPublishing {
+                        reason: dependency::NoPublishReason::Unchanged,
+                        adjustment: None,
+                    },
+                });
+            }
+        }
+        merge_crates(&mut crates, crates_this_round);
+    }
+    Ok(crates)
 }
 
 fn promote_changed_boundaries(
@@ -440,6 +458,11 @@ fn forward_propagate_breaking_changes_for_manifest_updates<'meta>(
     let mut seen = BTreeSet::default();
     loop {
         let mut new_crates_this_round = Vec::<Dependency<'_>>::new();
+        let planned_parallel: BTreeSet<_> = crates
+            .iter()
+            .filter(|dep| parallel_companion_planned(dep))
+            .map(|dep| &dep.package.id)
+            .collect();
         for dependee in set_to_expand_from {
             for dependant in workspace_packages.iter().filter(|p| {
                 !checks.is_boundary(p)
@@ -449,6 +472,7 @@ fn forward_propagate_breaking_changes_for_manifest_updates<'meta>(
                         dependee.package,
                         !dependee.mode.version_adjustment_bump().is_some_and(Bump::is_breaking),
                         checks,
+                        &planned_parallel,
                         &mut BTreeSet::new(),
                     )
             }) {
@@ -691,7 +715,12 @@ fn find_safety_bump_edits_backwards_from_crates_for_publish(
             Some(dep_bump)
                 if dep_bump.is_breaking()
                     || (dep.mode.manifest_will_change()
-                        && checks.uses_unstable(current.package, edge, dep.package)) =>
+                        && checks.uses_unstable(
+                            current.package,
+                            edge,
+                            dep.package,
+                            parallel_companion_planned(dep),
+                        )) =>
             {
                 if !checks.is_boundary(current.package) && !edits.iter().any(|e| e.crates_idx == current_idx) {
                     edits.push(EditForPublish::from(current_idx, vec![dep_idx]));
@@ -701,7 +730,9 @@ fn find_safety_bump_edits_backwards_from_crates_for_publish(
                 }
             }
             _ => {
-                if checks.is_boundary(dep.package) && !checks.uses_unstable(current.package, edge, dep.package) {
+                if checks.is_boundary(dep.package)
+                    && !checks.uses_unstable(current.package, edge, dep.package, parallel_companion_planned(dep))
+                {
                     continue;
                 }
                 seen.insert(dep_idx);
@@ -728,12 +759,19 @@ fn find_safety_bump_edits_backwards_from_crates_for_publish(
     breaking_indices
 }
 
+fn parallel_companion_planned(dep: &Dependency<'_>) -> bool {
+    dep.mode
+        .version_adjustment_bump()
+        .is_some_and(|bump| crate::api::has_parallel_release(dep.package, &bump.next_release))
+}
+
 fn inherits_breakage(
     ctx: &Context,
     consumer: &Package,
     source: &Package,
     unstable_only: bool,
     checks: &Checks<'_>,
+    planned_parallel: &BTreeSet<&PackageId>,
     seen: &mut BTreeSet<PackageId>,
 ) -> bool {
     if !seen.insert(consumer.id.clone()) {
@@ -741,13 +779,14 @@ fn inherits_breakage(
     }
     consumer.dependencies.iter().any(|edge| {
         if package_eq_dependency_ignore_dev_without_version(source, edge) {
-            return !unstable_only || checks.uses_unstable(consumer, edge, source);
+            return !unstable_only
+                || checks.uses_unstable(consumer, edge, source, planned_parallel.contains(&source.id));
         }
         workspace_package_by_dependency(&ctx.meta, edge).is_some_and(|dep| {
             package_eq_dependency_ignore_dev_without_version(dep, edge)
                 && checks.is_boundary(dep)
-                && checks.uses_unstable(consumer, edge, dep)
-                && inherits_breakage(ctx, dep, source, unstable_only, checks, seen)
+                && checks.uses_unstable(consumer, edge, dep, planned_parallel.contains(&dep.id))
+                && inherits_breakage(ctx, dep, source, unstable_only, checks, planned_parallel, seen)
         })
     })
 }
@@ -759,6 +798,7 @@ fn depth_first_traversal<'meta>(
     root: &Package,
     allow_auto_publish_of_stable_crates: bool,
     bump_when_needed: bool,
+    checks: &Checks<'_>,
 ) -> anyhow::Result<()> {
     for workspace_dependency in root
         .dependencies
@@ -777,6 +817,7 @@ fn depth_first_traversal<'meta>(
             workspace_dependency,
             allow_auto_publish_of_stable_crates,
             bump_when_needed,
+            checks,
         )?;
 
         let selected = ctx.crate_names.contains(&workspace_dependency.name);
@@ -805,7 +846,7 @@ fn depth_first_traversal<'meta>(
                         mode: dependency::Mode::ToBePublished {
                             adjustment: VersionAdjustment::Changed {
                                 change: Some(change),
-                                bump: version::bump_package(workspace_dependency, ctx, bump_when_needed)?,
+                                bump: version::bump_package(workspace_dependency, ctx, bump_when_needed, checks)?,
                             },
                         },
                     }
@@ -850,6 +891,7 @@ fn adjust_workspace_crates_depending_on_adjusted_crates<'meta>(
     ctx: &'meta Context,
     crates: &mut Vec<Dependency<'meta>>,
     bump_when_needed: bool,
+    checks: &Checks<'_>,
 ) -> anyhow::Result<()> {
     loop {
         let version_adjusted_workspace_crates: Vec<_> = crates
@@ -871,7 +913,7 @@ fn adjust_workspace_crates_depending_on_adjusted_crates<'meta>(
 
             match crates.iter_mut().find(|c| c.package.id == wsp.id) {
                 Some(existing) => {
-                    changed |= maybe_promote_selected_dependency(existing, ctx, bump_when_needed)?;
+                    changed |= maybe_promote_selected_dependency(existing, ctx, bump_when_needed, checks)?;
                 }
                 None => {
                     crates.push(Dependency {
@@ -907,6 +949,7 @@ fn maybe_promote_selected_dependency(
     dependency: &mut Dependency<'_>,
     ctx: &Context,
     bump_when_needed: bool,
+    checks: &Checks<'_>,
 ) -> anyhow::Result<bool> {
     match &mut dependency.mode {
         dependency::Mode::ToBePublished { .. } => Ok(false),
@@ -919,7 +962,7 @@ fn maybe_promote_selected_dependency(
                 dependency.mode = dependency::Mode::ToBePublished {
                     adjustment: VersionAdjustment::Changed {
                         change: None,
-                        bump: version::bump_package(dependency.package, ctx, bump_when_needed)?,
+                        bump: version::bump_package(dependency.package, ctx, bump_when_needed, checks)?,
                     },
                 };
                 Ok(true)

@@ -156,7 +156,10 @@ esac
             ),
         )?;
         git(dir.path(), "add client-check.sh")?;
-        git(dir.path(), "commit -am 'configure experimental API check'")?;
+        git(
+            dir.path(),
+            "commit -am 'change(csr-api-facade)!: change the experimental API'",
+        )?;
         let output = release(dir.path(), &[])?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{stderr}");
@@ -420,22 +423,15 @@ esac
             .lines()
             .map(serde_json::from_str::<serde_json::Value>)
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        for (profile, result) in [(false, stable), (true, experimental)] {
-            let count = requests
-                .iter()
-                .filter(|request| (request["experimental"].as_bool() == Some(true)) == profile)
-                .count();
-            if result == 3 {
-                assert_eq!(
-                    count, 1,
-                    "incomplete comparisons are skipped for the rest of the invocation"
-                );
-            } else {
-                assert!(
-                    count > 1,
-                    "completed comparisons must be rechecked when candidates change"
-                );
-            }
+        for profile in [false, true] {
+            assert!(
+                requests
+                    .iter()
+                    .filter(|request| (request["experimental"].as_bool() == Some(true)) == profile)
+                    .count()
+                    > 1,
+                "comparisons must be rechecked when candidates change"
+            );
         }
         assert!(
             !stderr.contains("Stable API of 'csr-api-facade' requires a breaking release"),
@@ -485,45 +481,785 @@ fn missing_checker_and_malformed_metadata_abort() -> gix_testtools::Result {
 
 #[test]
 fn checks_are_repeated_when_another_boundary_changes_candidate_versions() -> gix_testtools::Result {
-    let dir = fixture(Some(10), "")?;
-    let root = dir.path();
-    let manifest = root.join("client/Cargo.toml");
-    fs::write(
-        &manifest,
-        format!(
-            "{}\n[package.metadata.smart-release]\napi-check = [\"sh\", \"client-check.sh\"]\n",
-            fs::read_to_string(&manifest)?
-        ),
-    )?;
-    fs::write(
-        root.join("client-check.sh"),
-        r#"#!/bin/sh
+    for (facade_result, provisional_result, final_result, dev_dependency, extra, expected) in [
+        (10, 0, 10, false, &[][..], "2.0.0"),
+        (10, 10, 0, false, &[][..], "1.2.4"),
+        (10, 10, 0, true, &[][..], "1.2.4"),
+        (10, 3, 0, false, &[][..], "1.2.4"),
+        (10, 3, 0, false, &["--no-api-check"][..], "1.2.4"),
+        (3, 10, 0, false, &["--no-api-check"][..], "1.2.4"),
+        (3, 3, 0, false, &["--no-api-check"][..], "1.2.4"),
+    ] {
+        let dir = fixture(Some(facade_result), "")?;
+        let root = dir.path();
+        let manifest = root.join("client/Cargo.toml");
+        let mut contents = fs::read_to_string(&manifest)?;
+        if dev_dependency {
+            contents = contents.replace("[dependencies]", "[dev-dependencies]");
+            fs::write(root.join("client/src/lib.rs"), "pub fn value() {} // adapted API\n")?;
+            git(root, "commit -am 'fix(csr-api-client): adapt to the facade change'")?;
+        }
+        fs::write(
+            manifest,
+            format!("{contents}\n[package.metadata.smart-release]\napi-check = [\"sh\", \"client-check.sh\"]\n"),
+        )?;
+        fs::write(
+            root.join("client-check.sh"),
+            format!(
+                r#"#!/bin/sh
 request=$(cat)
 printf '%s\n' "$request" >> client-requests.jsonl
 case "$request" in
-    *'"next_version":"2.0.0"'*) exit 10 ;;
+    *'"name":"csr-api-client","current_version":"1.2.3","baseline_version":"1.2.3","next_version":"2.0.0"'*) exit {provisional_result} ;;
+    *'"name":"csr-api-facade","current_version":"1.2.3","baseline_version":"1.2.3","next_version":"2.0.0"'*) exit {final_result} ;;
+    *) exit {provisional_result} ;;
+esac
+"#
+            ),
+        )?;
+        fs::write(root.join("facade/src/lib.rs"), "pub fn replacement() {}\n")?;
+        git(root, "add .")?;
+        git(root, "commit -m 'change(csr-api-facade)!: replace the stable API'")?;
+        let output = if dev_dependency {
+            release_packages(root, &["csr-api-client", "csr-api-facade"], "auto", extra)?
+        } else {
+            release(root, extra)?
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(stderr.contains("'csr-api-facade' from 1.2.3 to 2.0.0"), "{stderr}");
+        assert!(
+            stderr.contains(&format!("'csr-api-client' from 1.2.3 to {expected}")),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("API check for 'csr-api-client';"), "{stderr}");
+        let requests = fs::read_to_string(root.join("client-requests.jsonl"))?
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let stable_requests = requests
+            .iter()
+            .filter(|request| request["experimental"].as_bool() != Some(true))
+            .count();
+        if facade_result == 10 {
+            let expected_checks = if final_result == 10 { 2 } else { 1 };
+            assert_eq!(
+                stable_requests, expected_checks,
+                "the consumer checks only settled dependency versions"
+            );
+            assert!(requests.iter().all(|request| request["dependencies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|dep| { dep["name"] == "csr-api-facade" && dep["next_version"] == "2.0.0" })));
+        } else {
+            assert!(stable_requests >= 2, "a fallback rechecks the consumer's candidate");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn normal_dependency_checks_run_first_even_with_a_dev_cycle() -> gix_testtools::Result {
+    for (check_dev_dependency, packages) in [
+        (false, ["csr-api-client", "csr-api-facade"]),
+        (false, ["csr-api-facade", "csr-api-client"]),
+        (true, ["csr-api-client", "csr-api-facade"]),
+    ] {
+        let dir = fixture(Some(10), "")?;
+        let root = dir.path();
+        let facade = root.join("facade/Cargo.toml");
+        fs::write(
+            &facade,
+            format!(
+                "{}\n[dev-dependencies]\ncsr-api-client = {{ path = \"../client\", version = \"1.2.3\" }}\n",
+                fs::read_to_string(&facade)?
+            ),
+        )?;
+        let client = root.join("client/Cargo.toml");
+        fs::write(
+            &client,
+            format!(
+                "{}\n[package.metadata.smart-release]\napi-check = [\"sh\", \"client-check.sh\"]\n",
+                fs::read_to_string(&client)?
+            ),
+        )?;
+        fs::write(
+            root.join("client-check.sh"),
+            r#"#!/bin/sh
+request=$(cat)
+printf '%s\n' "$request" >> client-requests.jsonl
+case "$request" in
+    *'"name":"csr-api-facade","current_version":"1.2.3","baseline_version":"1.2.3","next_version":"2.0.0"'*) exit 0 ;;
+    *) exit 10 ;;
+esac
+"#,
+        )?;
+        if check_dev_dependency {
+            fs::write(
+                root.join("client-check.sh"),
+                r#"request=$(cat)
+case "$request" in
+    *'"name":"csr-api-client","current_version":"1.2.3","baseline_version":"1.2.3","next_version":"2.0.0"'*)
+        case "$request" in
+            *'"name":"csr-api-facade","current_version":"1.2.3","baseline_version":"1.2.3","next_version":"2.0.0"'*) exit 3 ;;
+        esac ;;
+esac
+exit 10
+"#,
+            )?;
+            fs::write(
+                root.join("check.sh"),
+                r#"#!/bin/sh
+request=$(cat)
+case "$request" in
+    *'"name":"csr-api-client","current_version":"1.2.3","baseline_version":"1.2.3","next_version":"2.0.0"'*) exit 0 ;;
+    *) exit 10 ;;
+esac
+"#,
+            )?;
+        }
+        git(root, "add .")?;
+        git(root, "commit -m 'change(csr-api-facade)!: replace the stable API'")?;
+        fs::write(root.join("client/src/lib.rs"), "pub fn value() {} // adapted API\n")?;
+        git(root, "commit -am 'fix(csr-api-client): adapt to the facade change'")?;
+        let output = release_packages(root, &packages, "auto", &["--no-dependencies"])?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        if check_dev_dependency {
+            assert!(stderr.contains("'csr-api-client' from 1.2.3 to 2.0.0"), "{stderr}");
+            assert!(stderr.contains("'csr-api-facade' from 1.2.3 to 1.2.4"), "{stderr}");
+            continue;
+        }
+        assert!(stderr.contains("'csr-api-facade' from 1.2.3 to 2.0.0"), "{stderr}");
+        assert!(stderr.contains("'csr-api-client' from 1.2.3 to 1.2.4"), "{stderr}");
+        let requests = fs::read_to_string(root.join("client-requests.jsonl"))?;
+        assert_eq!(requests.lines().count(), 2, "once each for stable and experimental");
+        assert!(requests
+            .lines()
+            .all(|request| request.contains(r#""next_version":"2.0.0""#)));
+    }
+    Ok(())
+}
+
+#[test]
+fn workspace_version_changes_can_resolve_a_provisional_rejection() -> gix_testtools::Result {
+    for dev_cycle in [true, false] {
+        let dir = fixture(Some(0), "")?;
+        let root = dir.path();
+        let facade = root.join("facade/Cargo.toml");
+        fs::write(
+            &facade,
+            fs::read_to_string(&facade)?.replace(
+                "[dependencies]\ncsr-api-leaf = { path = \"../leaf\", version = \"0.2.0\" }",
+                if dev_cycle {
+                    "[dev-dependencies]\ncsr-api-client = { path = \"../client\", version = \"1.2.3\" }"
+                } else {
+                    ""
+                },
+            ),
+        )?;
+        let client = root.join("client/Cargo.toml");
+        fs::write(
+        &client,
+        format!(
+            "{}csr-api-leaf = {{ path = \"../leaf\", version = \"0.2.0\" }}\n[package.metadata.smart-release]\napi-check = [\"sh\", \"pass.sh\"]\n",
+            fs::read_to_string(&client)?
+        ),
+    )?;
+        let leaf = root.join("leaf/Cargo.toml");
+        fs::write(
+            &leaf,
+            format!(
+                "{}[package.metadata.smart-release]\napi-check = [\"sh\", \"fail.sh\"]\n",
+                fs::read_to_string(&leaf)?
+            ),
+        )?;
+        fs::write(root.join("pass.sh"), "cat >/dev/null\nexit 0\n")?;
+        fs::write(root.join("fail.sh"), "cat >/dev/null\nexit 10\n")?;
+        fs::write(
+            root.join("check.sh"),
+            r#"request=$(cat)
+case "$request" in
+    *'"name":"csr-api-leaf","current_version":"0.2.0","baseline_version":"0.2.0","next_version":"0.3.0"'*) exit 0 ;;
+    *) exit 10 ;;
+esac
+"#,
+        )?;
+        git(root, "add .")?;
+        git(root, "commit -m 'fix: update the leaf and adapt its consumers'")?;
+        let packages = ["csr-api-facade", "csr-api-leaf", "csr-api-client"];
+        let output = release_packages(root, &packages, "auto", &["--no-dependencies"])?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(stderr.contains("'csr-api-leaf' from 0.2.0 to 0.3.0"), "{stderr}");
+        for package in ["csr-api-facade", "csr-api-client"] {
+            assert!(stderr.contains(&format!("'{package}' from 1.2.3 to 1.2.4")), "{stderr}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_cyclic_recovery_tries_another_fallback() -> gix_testtools::Result {
+    let dir = fixture(None, "")?;
+    let root = dir.path();
+    for package in ["facade", "client"] {
+        let path = root.join(package).join("Cargo.toml");
+        let manifest = fs::read_to_string(&path)?;
+        let manifest = manifest
+            .split_once("[dependencies]")
+            .expect("fixture dependency table")
+            .0;
+        fs::write(
+            &path,
+            format!(
+                "{manifest}\n[package.metadata.smart-release]\napi-check = [\"sh\", \"check.sh\", \"{package}\"]\n"
+            ),
+        )?;
+    }
+    fs::write(
+        root.join("check.sh"),
+        r#"#!/bin/sh
+request=$(cat)
+case "$request" in *'"experimental":true'*) exit 0 ;; esac
+case "$request" in
+    *'"name":"csr-api-client","current_version":"1.2.3","baseline_version":"1.2.3","next_version":"2.0.0"'*) client=major ;;
+    *) client=patch ;;
+esac
+case "$request" in
+    *'"name":"csr-api-facade","current_version":"1.2.3","baseline_version":"1.2.3","next_version":"2.0.0"'*) facade=major ;;
+    *) facade=patch ;;
+esac
+case "$1:$client:$facade" in
+    client:major:major|facade:major:*) exit 0 ;;
+    *) exit 3 ;;
+esac
+"#,
+    )?;
+    git(root, "commit -am 'change!: change both APIs'")?;
+    let output = release_packages(root, &["csr-api-client", "csr-api-facade"], "auto", &["--no-api-check"])?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("'csr-api-client' from 1.2.3 to 2.0.0"), "{stderr}");
+    assert!(stderr.contains("'csr-api-facade' from 1.2.3 to 1.2.4"), "{stderr}");
+    assert!(
+        stderr.contains("Skipping incomplete stable API check for 'csr-api-client'"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn incomplete_checks_are_retried_when_another_fallback_changes_the_plan() -> gix_testtools::Result {
+    for packages in [
+        ["csr-api-client", "csr-api-facade"],
+        ["csr-api-facade", "csr-api-client"],
+    ] {
+        let dir = fixture(Some(3), "")?;
+        let root = dir.path();
+        let manifest = root.join("client/Cargo.toml");
+        fs::write(
+            &manifest,
+            format!(
+                "{}\n[package.metadata.smart-release]\napi-check = [\"sh\", \"client-check.sh\"]\n",
+                fs::read_to_string(&manifest)?.replace("[dependencies]", "[dev-dependencies]")
+            ),
+        )?;
+        fs::write(
+            root.join("client-check.sh"),
+            r#"#!/bin/sh
+request=$(cat)
+printf '%s\n' "$request" >> client-requests.jsonl
+case "$request" in
+    *'"name":"csr-api-facade","current_version":"1.2.3","baseline_version":"1.2.3","next_version":"2.0.0"'*) exit 0 ;;
+    *) exit 3 ;;
+esac
+"#,
+        )?;
+        fs::write(root.join("facade/src/lib.rs"), "pub fn replacement() {}\n")?;
+        git(root, "add .")?;
+        git(root, "commit -m 'change(csr-api-facade)!: replace the stable API'")?;
+        fs::write(
+            root.join("client/src/lib.rs"),
+            "pub fn value() {} // adapt tests to the facade\n",
+        )?;
+        git(
+            root,
+            "commit -am 'fix(csr-api-client): adapt tests to the facade change'",
+        )?;
+        let output = release_packages(root, &packages, "auto", &["--no-api-check"])?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(stderr.contains("'csr-api-facade' from 1.2.3 to 2.0.0"), "{stderr}");
+        assert!(stderr.contains("'csr-api-client' from 1.2.3 to 1.2.4"), "{stderr}");
+        assert!(!stderr.contains("API check for 'csr-api-client';"), "{stderr}");
+        let requests = fs::read_to_string(root.join("client-requests.jsonl"))?;
+        assert_eq!(
+            requests.lines().collect::<std::collections::BTreeSet<_>>().len(),
+            requests.lines().count(),
+            "each checker request runs only once"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_recovered_check_revalidates_dependents_of_a_withdrawn_fallback_bump() -> gix_testtools::Result {
+    let dir = fixture(None, "")?;
+    let root = dir.path();
+    for package in ["leaf", "facade", "client"] {
+        let path = root.join(package).join("Cargo.toml");
+        let mut manifest = fs::read_to_string(&path)?.replace("0.2.0", "1.2.3");
+        if package == "facade" {
+            manifest = manifest.replacen("1.2.3", "0.2.3", 1);
+        } else if package == "client" {
+            manifest = manifest.replace(
+                "path = \"../facade\", version = \"1.2.3\"",
+                "path = \"../facade\", version = \"0.2.3\"",
+            );
+        }
+        fs::write(
+            &path,
+            format!(
+                "{manifest}\n[package.metadata.smart-release]\napi-check = [\"sh\", \"check.sh\", \"{package}\"]\n"
+            ),
+        )?;
+    }
+    fs::write(
+        root.join("check.sh"),
+        r#"#!/bin/sh
+request=$(cat)
+case "$1:$request" in
+    leaf:*'"experimental":true'*) exit 0 ;;
+    leaf:*) exit 3 ;;
+    facade:*'"name":"csr-api-leaf","current_version":"1.2.3","baseline_version":"1.2.3","next_version":"2.0.0"'*) exit 0 ;;
+    facade:*'"experimental":true'*) exit 3 ;;
+    client:*'"name":"csr-api-facade","current_version":"0.2.3","baseline_version":"0.2.3","next_version":"0.3.0"'*) exit 10 ;;
     *) exit 0 ;;
 esac
 "#,
     )?;
+    git(root, "commit -am 'prepare the dependency chain'")?;
+    let output = release(root, &["--no-api-check"])?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    for (package, versions) in [
+        ("leaf", "1.2.3 to 2.0.0"),
+        ("facade", "0.2.3 to 0.2.4"),
+        ("client", "1.2.3 to 1.2.4"),
+    ] {
+        assert!(
+            stderr.contains(&format!("'csr-api-{package}' from {versions}")),
+            "{stderr}"
+        );
+    }
+    assert!(
+        !stderr.contains("Stable API of 'csr-api-client' requires a breaking release"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_experimental_fallback_can_enable_a_parallel_companion() -> gix_testtools::Result {
+    let dir = fixture(Some(0), "")?;
+    let root = dir.path();
+    let manifest = root.join("facade/Cargo.toml");
+    fs::write(
+        &manifest,
+        fs::read_to_string(&manifest)?
+            .replacen("1.2.3", "1.2.3-alpha.1", 1)
+            .replace("unstable-api", "unstable"),
+    )?;
+    let client = root.join("client/Cargo.toml");
+    fs::write(
+        &client,
+        fs::read_to_string(&client)?.replace("version = \"1.2.3\",", "version = \"1.2.3-alpha.1\","),
+    )?;
+    fs::write(
+        root.join("check.sh"),
+        r#"#!/bin/sh
+case "$(cat)" in
+    *'"experimental":true'*) exit 3 ;;
+    *) exit 0 ;;
+esac
+"#,
+    )?;
+    git(root, "commit -am 'prepare the stable release'")?;
+    let output = release_packages(root, &["csr-api-facade"], "keep", &["--no-api-check"])?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("'csr-api-facade' from 1.2.3-alpha.1 to 1.3.0"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn experimental_fallback_can_resolve_an_incomplete_stable_check() -> gix_testtools::Result {
+    for (minor_stable_result, minor_experimental_result, expected) in [(0, 3, "1.3.0"), (3, 0, "2.0.0")] {
+        let dir = fixture(Some(0), "")?;
+        let root = dir.path();
+        fs::write(
+            root.join("check.sh"),
+            format!(
+                r#"#!/bin/sh
+request=$(cat)
+case "$request" in
+    *'"experimental":true'*'"name":"csr-api-facade","current_version":"1.2.3","baseline_version":"1.2.3","next_version":"2.0.0"'*) exit 0 ;;
+    *'"experimental":true'*'"name":"csr-api-facade","current_version":"1.2.3","baseline_version":"1.2.3","next_version":"1.3.0"'*) exit {minor_experimental_result} ;;
+    *'"name":"csr-api-facade","current_version":"1.2.3","baseline_version":"1.2.3","next_version":"1.3.0"'*) exit {minor_stable_result} ;;
+    *) exit 3 ;;
+esac
+"#
+            ),
+        )?;
+        fs::write(
+            root.join("facade/src/lib.rs"),
+            "pub fn value() {} // experimental change\n",
+        )?;
+        git(
+            root,
+            "commit -am 'change(csr-api-facade)!: change the experimental API'",
+        )?;
+
+        let output = release(root, &["--no-api-check"])?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains(&format!("'csr-api-facade' from 1.2.3 to {expected}")),
+            "{stderr}"
+        );
+        assert_eq!(stderr.contains("Skipping incomplete stable"), minor_stable_result != 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn alternating_checker_fallbacks_abort_the_release_plan() -> gix_testtools::Result {
+    let dir = fixture(Some(0), "")?;
+    let root = dir.path();
+    fs::write(
+        root.join("check.sh"),
+        r#"#!/bin/sh
+request=$(cat)
+case "$request" in
+    *'"experimental":true'*) exit 0 ;;
+    *'"name":"csr-api-facade","current_version":"1.2.3","baseline_version":"1.2.3","next_version":"2.0.0"'*) exit 0 ;;
+    *) exit 3 ;;
+esac
+"#,
+    )?;
+    fs::write(root.join("facade/src/lib.rs"), "pub fn replacement() {}\n")?;
+    git(root, "commit -am 'change(csr-api-facade)!: replace the stable API'")?;
+
+    let output = release(root, &["--no-api-check"])?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("API checker failures did not settle on a release plan"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn recovered_stable_checks_can_keep_experimental_minor_bumps() -> gix_testtools::Result {
+    let dir = fixture(None, "")?;
+    let root = dir.path();
+    for package in ["facade", "client"] {
+        let path = root.join(package).join("Cargo.toml");
+        let manifest = fs::read_to_string(&path)?;
+        let manifest = manifest
+            .split_once("[dependencies]")
+            .expect("fixture dependency table")
+            .0;
+        fs::write(
+            &path,
+            format!(
+                "{manifest}\n[package.metadata.smart-release]\napi-check = [\"sh\", \"check.sh\", \"{package}\"]\n"
+            ),
+        )?;
+        fs::write(root.join(package).join("src/lib.rs"), "pub fn replacement() {}\n")?;
+    }
+    fs::write(
+        root.join("check.sh"),
+        r#"#!/bin/sh
+request=$(cat)
+patch='"name":"csr-api-'"$1"'","current_version":"1.2.3","baseline_version":"1.2.3","next_version":"1.2.4"'
+case "$request" in
+    *'"experimental":true'*"$patch"*) exit 0 ;;
+    *'"experimental":true'*) exit 10 ;;
+    *"$patch"*) exit 3 ;;
+    *) exit 0 ;;
+esac
+"#,
+    )?;
+    git(root, "commit -am 'change!: replace the experimental APIs'")?;
+    let output = release_packages(root, &["csr-api-client", "csr-api-facade"], "auto", &["--no-api-check"])?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("'csr-api-facade' from 1.2.3 to 1.3.0"), "{stderr}");
+    assert!(stderr.contains("'csr-api-client' from 1.2.3 to 1.3.0"), "{stderr}");
+    assert!(!stderr.contains("Skipping incomplete stable"), "{stderr}");
+    Ok(())
+}
+
+#[test]
+fn a_deferred_stable_fallback_can_resolve_a_cycle() -> gix_testtools::Result {
+    let dir = fixture(Some(0), "")?;
+    let root = dir.path();
+    fs::write(root.join("facade/src/lib.rs"), "pub fn replacement() {}\n")?;
+    fs::write(
+        root.join("check.sh"),
+        r#"request=$(cat)
+case "$request" in
+    *'"name":"csr-api-facade","current_version":"1.2.3","baseline_version":"1.2.3","next_version":"1.3.0"'*) exit 0 ;;
+    *'"experimental":true'*'"name":"csr-api-facade","current_version":"1.2.3","baseline_version":"1.2.3","next_version":"2.0.0"'*) exit 0 ;;
+    *) exit 3 ;;
+esac
+"#,
+    )?;
+    git(root, "commit -am 'fix(csr-api-facade)!: replace the API'")?;
+    let output = release_packages(
+        root,
+        &["csr-api-facade"],
+        "auto",
+        &["--no-api-check", "--no-dependencies"],
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("'csr-api-facade' from 1.2.3 to 2.0.0"), "{stderr}");
+    assert_eq!(
+        stderr.matches("Skipping incomplete stable API check").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Skipping incomplete experimental"), "{stderr}");
+    Ok(())
+}
+
+#[test]
+fn recovery_can_keep_a_completed_stable_bump() -> gix_testtools::Result {
+    let dir = fixture(Some(0), "")?;
+    let root = dir.path();
+    let leaf = root.join("leaf/Cargo.toml");
+    fs::write(
+        &leaf,
+        format!(
+            "{}[dev-dependencies]\ncsr-api-facade = {{ path = \"../facade\", version = \"1.2.3\" }}\n[package.metadata.smart-release]\napi-check = [\"sh\", \"check.sh\"]\n",
+            fs::read_to_string(&leaf)?
+        ),
+    )?;
+    fs::write(root.join("facade/src/lib.rs"), "pub fn replacement() {}\n")?;
+    fs::write(
+        root.join("check.sh"),
+        r#"request=$(cat)
+case "$request" in
+    *'"package":"csr-api-facade"'*'"experimental":true'*) exit 0 ;;
+    *'"package":"csr-api-facade"'*'"name":"csr-api-leaf","current_version":"0.2.0","baseline_version":"0.2.0","next_version":"0.3.0"'*) exit 10 ;;
+    *'"package":"csr-api-leaf"'*'"experimental":true'*)
+        case "$request" in
+            *'"name":"csr-api-facade","current_version":"1.2.3","baseline_version":"1.2.3","next_version":"2.0.0"'*) exit 0 ;;
+            *) exit 3 ;;
+        esac ;;
+    *) exit 0 ;;
+esac
+"#,
+    )?;
+    git(root, "commit -am 'fix: adapt to the leaf change'")?;
+    let packages = ["csr-api-facade", "csr-api-leaf"];
+    let output = release_packages(root, &packages, "auto", &["--no-api-check", "--no-dependencies"])?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("'csr-api-facade' from 1.2.3 to 2.0.0"), "{stderr}");
+    assert!(stderr.contains("'csr-api-leaf' from 0.2.0 to 0.2.1"), "{stderr}");
+    assert!(!stderr.contains("Skipping incomplete"), "{stderr}");
+    Ok(())
+}
+
+#[test]
+fn fallback_recovery_uses_current_verdicts_and_can_try_partial_plans() -> gix_testtools::Result {
+    for reconsider_rejection in [false, true] {
+        let dir = fixture(Some(0), "")?;
+        let root = dir.path();
+        let mut packages = Vec::new();
+        for (package, breaking) in [("facade", !reconsider_rejection), ("client", true)] {
+            let manifest = root.join(package).join("Cargo.toml");
+            let original = fs::read_to_string(&manifest)?;
+            let package_table = original.split_once("[dependencies]").expect("fixture dependencies").0;
+            fs::write(
+                &manifest,
+                format!("{package_table}[package.metadata.smart-release]\napi-check = [\"sh\", \"check.sh\", \"{reconsider_rejection}\", \"{package}\"]\n"),
+            )?;
+            fs::write(root.join(package).join("src/lib.rs"), "pub fn replacement() {}\n")?;
+            git(root, &format!("add {package}"))?;
+            let marker = if breaking { "!" } else { "" };
+            git(
+                root,
+                &format!("commit -m 'fix(csr-api-{package}){marker}: replace the API'"),
+            )?;
+            packages.push(format!("csr-api-{package}"));
+        }
+        fs::write(
+            root.join("check.sh"),
+            r#"request=$(cat)
+facade=$(printf '%s' "$request" | sed 's/.*"name":"csr-api-facade","current_version":"1.2.3","baseline_version":"1.2.3","next_version":"\([0-9.]*\)".*/\1/')
+client=$(printf '%s' "$request" | sed 's/.*"name":"csr-api-client","current_version":"1.2.3","baseline_version":"1.2.3","next_version":"\([0-9.]*\)".*/\1/')
+case "$request" in *'"experimental":true'*) experimental=true ;; *) experimental=false ;; esac
+case "$1:$2:$experimental:$facade:$client" in
+    false:*:true:*) exit 0 ;;
+    false:facade:false:*:1.2.4) exit 3 ;;
+    false:facade:false:*) exit 0 ;;
+    false:client:false:1.2.4:1.2.4|false:client:false:2.0.0:2.0.0) exit 3 ;;
+    false:client:false:*) exit 0 ;;
+    true:facade:false:*:1.2.4) exit 10 ;;
+    true:facade:false:*:2.0.0) exit 3 ;;
+    true:client:true:*:1.*) exit 10 ;;
+    true:client:false:*:2.0.0|true:client:false:1.2.4:1.3.0) exit 3 ;;
+    *) exit 0 ;;
+esac
+"#,
+        )?;
+        git(root, "commit -am 'configure the API checker'")?;
+        let packages: Vec<_> = packages.iter().map(String::as_str).collect();
+        let output = release_packages(root, &packages, "auto", &["--no-api-check", "--no-dependencies"])?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        let (facade, client) = if reconsider_rejection {
+            ("1.2.4", "2.0.0")
+        } else {
+            ("2.0.0", "1.2.4")
+        };
+        assert!(
+            stderr.contains(&format!("'csr-api-facade' from 1.2.3 to {facade}")),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains(&format!("'csr-api-client' from 1.2.3 to {client}")),
+            "{stderr}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_stable_incompatibility_survives_an_incomplete_recheck() -> gix_testtools::Result {
+    let dir = fixture(Some(0), "")?;
+    let root = dir.path();
+    let leaf = root.join("leaf/Cargo.toml");
+    let manifest = fs::read_to_string(&leaf)?.replace("0.2.0", "1.2.3");
+    fs::write(
+        leaf,
+        format!("{manifest}\n[package.metadata.smart-release]\napi-check = [\"sh\", \"leaf-check.sh\"]\n"),
+    )?;
+    let facade = root.join("facade/Cargo.toml");
+    let manifest = fs::read_to_string(&facade)?.replace("0.2.0", "1.2.3");
+    fs::write(facade, manifest)?;
+    fs::write(
+        root.join("leaf-check.sh"),
+        r#"#!/bin/sh
+case "$(cat)" in *'"experimental":true'*) exit 3 ;; *) exit 0 ;; esac
+"#,
+    )?;
+    fs::write(
+        root.join("check.sh"),
+        r#"#!/bin/sh
+case "$(cat)" in
+    *'"name":"csr-api-leaf","current_version":"1.2.3","baseline_version":"1.2.3","next_version":"1.3.0"'*) exit 3 ;;
+    *) exit 10 ;;
+esac
+"#,
+    )?;
     git(root, "add .")?;
-    git(root, "commit -m 'configure dependent API checker'")?;
+    git(root, "commit -m 'prepare the stable leaf fixture'")?;
+    git(root, "tag csr-api-leaf-v1.2.3")?;
+    fs::write(
+        root.join("leaf/src/lib.rs"),
+        "pub fn replacement() {} // fix the leaf\n",
+    )?;
+    git(root, "commit -am 'fix(csr-api-leaf): fix the leaf'")?;
+    fs::write(root.join("facade/src/lib.rs"), "pub fn replacement() {}\n")?;
+    git(root, "commit -am 'refactor(csr-api-facade): change its API'")?;
+    let output = release(root, &["--no-api-check"])?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("'csr-api-leaf' from 1.2.3 to 1.3.0"), "{stderr}");
+    assert!(stderr.contains("'csr-api-facade' from 1.2.3 to 2.0.0"), "{stderr}");
+    assert!(
+        stderr.contains("Skipping incomplete final stable API check for 'csr-api-facade'"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_stable_incompatibility_still_checks_the_final_major_candidate() -> gix_testtools::Result {
+    let dir = fixture(Some(0), "")?;
+    let root = dir.path();
+    fs::write(
+        root.join("check.sh"),
+        r#"#!/bin/sh
+request=$(cat)
+case "$request" in
+    *'"name":"csr-api-facade","current_version":"1.2.3","baseline_version":"1.2.3","next_version":"2.0.0"'*) exit 3 ;;
+    *) exit 10 ;;
+esac
+"#,
+    )?;
+    fs::write(root.join("facade/src/lib.rs"), "pub fn replacement() {}\n")?;
+    git(root, "commit -am 'change(csr-api-facade)!: replace the stable API'")?;
+    let output = release(root, &[])?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("failed (exit status: 3)"), "{stderr}");
+    let output = release(root, &["--no-api-check"])?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("'csr-api-facade' from 1.2.3 to 2.0.0"), "{stderr}");
+    Ok(())
+}
+
+#[test]
+fn a_new_companion_protects_unchecked_consumers_of_its_unstable_feature() -> gix_testtools::Result {
+    let dir = fixture(Some(0), "features = [\"unstable\"],")?;
+    let root = dir.path();
+    let facade = root.join("facade/Cargo.toml");
+    let manifest = fs::read_to_string(&facade)?;
+    fs::write(
+        facade,
+        manifest
+            .replace("unstable-features = [\"unstable-api\"]\n", "")
+            .replace("unstable-api", "unstable")
+            .replace("1.2.3", "1.2.3-alpha.1"),
+    )?;
+    let client = root.join("client/Cargo.toml");
+    let manifest = fs::read_to_string(&client)?;
+    fs::write(
+        client,
+        manifest.replace(
+            "path = \"../facade\", version = \"1.2.3\"",
+            "path = \"../facade\", version = \"1.2.3-alpha.1\"",
+        ),
+    )?;
+    git(root, "commit -am 'prepare the prerelease fixture'")?;
+    git(root, "tag csr-api-facade-v1.2.3-alpha.1")?;
+    fs::write(root.join("facade/src/lib.rs"), "pub fn replacement() {}\n")?;
+    git(
+        root,
+        "commit -am 'change(csr-api-facade)!: replace the experimental API'",
+    )?;
+
     let output = release(root, &[])?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
-    assert!(stderr.contains("'csr-api-client' from 1.2.3 to 2.0.0"), "{stderr}");
-    let requests = fs::read_to_string(root.join("client-requests.jsonl"))?
-        .lines()
-        .map(serde_json::from_str::<serde_json::Value>)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    assert_eq!(
-        requests
-            .iter()
-            .filter(|request| request["experimental"].as_bool() != Some(true))
-            .count(),
-        2,
-        "the dependent is rechecked when the rejected facade changes its candidate version"
+    assert!(
+        stderr.contains("'csr-api-facade' from 1.2.3-alpha.1 to 1.2.4"),
+        "{stderr}"
     );
+    assert!(stderr.contains("'csr-api-client' from 1.2.3 to 2.0.0"), "{stderr}");
     Ok(())
 }
 
@@ -557,26 +1293,94 @@ fn default_and_forwarded_features_count_as_unstable_consumers() -> gix_testtools
 }
 
 #[test]
-fn direct_breaking_changes_are_not_overridden_by_a_successful_check() -> gix_testtools::Result {
-    let dir = fixture(Some(0), "")?;
-    fs::write(dir.path().join("facade/src/lib.rs"), "pub fn different() {}\n")?;
-    git(
-        dir.path(),
-        "commit -am 'change(csr-api-facade)!: replace the facade API'",
+fn implicit_unstable_features_use_the_same_boundary_for_companions_and_safety_bumps() -> gix_testtools::Result {
+    let dir = fixture(Some(0), "features = [\"bridge\"]")?;
+    let root = dir.path();
+    let facade = root.join("facade/Cargo.toml");
+    fs::write(
+        &facade,
+        fs::read_to_string(&facade)?
+            .replace(
+                "csr-api-leaf = { path = \"../leaf\", version = \"0.2.0\" }",
+                "unstable = { package = \"csr-api-leaf\", path = \"../leaf\", version = \"0.2.0\", optional = true }",
+            )
+            .replace("[features]\n", "[features]\nbridge = [\"unstable/extra\"]\n"),
     )?;
-    let output = release(dir.path(), &[])?;
+    let leaf = root.join("leaf/Cargo.toml");
+    fs::write(&leaf, format!("{}[features]\nextra = []\n", fs::read_to_string(&leaf)?))?;
+    fs::write(
+        root.join("facade/src/lib.rs"),
+        "pub fn value() {}\n#[cfg(feature = \"unstable\")] pub fn new_api() {}\n",
+    )?;
+    git(root, "commit -am 'fix(csr-api-facade)!: replace the experimental API'")?;
+    fs::write(root.join("client/src/lib.rs"), "pub use csr_api_facade::new_api;\n")?;
+    git(
+        root,
+        "commit -am 'fix(csr-api-client): adapt to the new experimental API'",
+    )?;
+    let packages = ["csr-api-facade", "csr-api-client"];
+    let output = release_packages(root, &packages, "auto", &["--no-dependencies"])?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
-    assert!(stderr.contains("'csr-api-facade' from 1.2.3 to 2.0.0"), "{stderr}");
+    assert!(stderr.contains("'csr-api-facade' from 1.2.3 to 1.2.4"), "{stderr}");
     assert!(stderr.contains("'csr-api-client' from 1.2.3 to 2.0.0"), "{stderr}");
-    let commit = git(dir.path(), "rev-parse HEAD")?;
-    assert!(
-        stderr.contains(&format!(
-            "'csr-api-facade' 1.2.3 -> 2.0.0 (publish): breaking commit {}: replace the facade API",
-            commit.trim()
-        )),
-        "{stderr}"
-    );
+    Ok(())
+}
+
+#[test]
+fn stable_api_checks_decide_whether_a_breaking_commit_needs_a_breaking_release() -> gix_testtools::Result {
+    for (result, expected, extra) in [
+        (Some(0), "1.2.4", &[][..]),
+        (Some(10), "2.0.0", &[][..]),
+        (None, "2.0.0", &[][..]),
+        (Some(3), "2.0.0", &["--no-api-check"][..]),
+    ] {
+        let dir = fixture(result, "")?;
+        let root = dir.path();
+        let manifest = root.join("facade/Cargo.toml");
+        fs::write(
+            &manifest,
+            fs::read_to_string(&manifest)?.replace("unstable-api", "unstable"),
+        )?;
+        let stable_api = if result == Some(10) { "" } else { "pub fn value() {}\n" };
+        fs::write(
+            root.join("facade/src/lib.rs"),
+            format!("{stable_api}#[cfg(feature = \"unstable\")] pub fn different() {{}}\n"),
+        )?;
+        git(
+            root,
+            "commit -am 'change(csr-api-facade)!: replace the experimental API'",
+        )?;
+
+        let output = release(root, extra)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        for package in ["csr-api-facade", "csr-api-client"] {
+            assert!(
+                stderr.contains(&format!("'{package}' from 1.2.3 to {expected}")),
+                "{stderr}"
+            );
+        }
+        assert_eq!(
+            stderr.contains("Checking stable API compatibility of 'csr-api-facade'"),
+            result.is_some(),
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains("Checking experimental API compatibility of 'csr-api-facade'"),
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr.contains("breaking commit "),
+            matches!(result, None | Some(3)),
+            "{stderr}"
+        );
+        assert_eq!(
+            stderr.contains("API compatibility check reported an incompatible stable API"),
+            result == Some(10),
+            "{stderr}"
+        );
+    }
     Ok(())
 }
 
@@ -945,16 +1749,25 @@ fn release(root: &Path, extra: &[&str]) -> std::io::Result<std::process::Output>
 }
 
 fn release_package(root: &Path, package: &str, extra: &[&str]) -> std::io::Result<std::process::Output> {
+    release_packages(root, &[package], "patch", extra)
+}
+
+fn release_packages(
+    root: &Path,
+    packages: &[&str],
+    bump: &str,
+    extra: &[&str],
+) -> std::io::Result<std::process::Output> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-smart-release"));
     gix_testtools::configure_git_environment(&mut command, root)
         .current_dir(root)
         .env("CARGO_HOME", root.join("cargo-home"))
         .env("CARGO_NET_OFFLINE", "true")
+        .arg("smart-release")
+        .args(packages)
         .args([
-            "smart-release",
-            package,
             "--bump",
-            "patch",
+            bump,
             "--bump-dependencies",
             "auto",
             "--no-bump-on-demand",

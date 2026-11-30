@@ -896,7 +896,7 @@ fn versioned_dev_dependency(
     Ok(false)
 }
 
-fn requests_experimental<'a>(
+pub(crate) fn requests_experimental<'a>(
     dependency: &cargo_metadata::Dependency,
     target: &Package,
     forwarding: impl Iterator<Item = &'a str>,

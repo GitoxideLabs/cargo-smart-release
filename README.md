@@ -163,8 +163,10 @@ members are not recursively compared. The default audit is not recursive.
 
 Stable incompatibility requires a breaking release. A parallel `0.x` companion
 always starts a new minor series, so experimental changes do not set the stable
-version increment. Explicit major bumps and breaking commits retain their
-stronger release intent.
+version increment. With automatic version bumps, configured API checks determine
+whether a breaking commit requires a breaking stable release. The commit keeps its breaking
+marker in the changelog. Use an explicit major bump for changes the checker
+cannot detect, such as breaking behavior with the same signatures.
 
 For crates using a single release series, the full comparison enables all declared
 `unstable-features` together on each supported profile and includes experimental
@@ -288,9 +290,9 @@ failures or missing executables, fall back to conservative handling. A failed
 stable comparison loses its API boundary and uses the existing conservative
 version and dependency rules. A failed experimental comparison requires at least
 a minor release, since patch compatibility could not be established, while a
-completed stable comparison remains effective. Each failed comparison is skipped
-for the rest of that invocation; other comparisons keep running and completed
-results are rechecked when candidate versions change.
+completed stable comparison remains effective. Smart-release retries a comparison
+when the release plan changes its inputs and uses conservative handling if the
+comparison remains incomplete in the final plan.
 
 This can produce larger bumps and leaves compatibility unverified for incomplete
 checks. Review the API changes manually before using it; a build failure is not a
@@ -299,11 +301,13 @@ stays enabled, and the next invocation attempts all checkers again, aborting on
 failures unless this flag is supplied. Checker tool or build failures suggest
 this override; completed incompatibility findings keep their required bumps.
 
-Direct breaking conventional commits retain their breaking bumps. Crates without
-this metadata retain conservative dependency propagation. Consumers that enable an
-excluded feature, including defaults, aliases, and feature forwarding, retain
-conservative bumps unless they establish their own checked API boundary. A
-compatible boundary still receives a patch release when its dependencies change.
+Breaking conventional commits trigger conservative breaking bumps when a crate has
+no stable API check or its stable check could not complete under `--no-api-check`.
+Crates without this metadata retain conservative dependency propagation.
+Consumers that enable an excluded feature, including defaults, aliases, and
+feature forwarding, retain conservative bumps unless they establish their own
+checked API boundary. A compatible boundary still receives a patch release when
+its dependencies change.
 Publishing stable crates still requires `--auto-publish-of-stable-crates` unless
 they were selected explicitly.
 

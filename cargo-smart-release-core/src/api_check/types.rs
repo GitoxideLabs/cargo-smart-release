@@ -96,7 +96,7 @@ pub struct ReleaseRequest {
 /// Used in [`ReleaseRequest::dependencies`]. Versions serialize as semver strings;
 /// all fields except [`experimental_breaking`](Self::experimental_breaking) are
 /// required when deserializing, and unknown fields are rejected.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseDependency {
     /// Cargo package name of the workspace member, rather than its library name or alias.

@@ -5,14 +5,14 @@ use std::{
 };
 
 use anyhow::{bail, Context as _};
-use cargo_metadata::{Dependency as CargoDependency, Package, PackageId};
+use cargo_metadata::{Dependency as CargoDependency, DependencyKind, Package, PackageId};
 use cargo_smart_release_core::api_check::{ReleaseDependency, ReleaseRequest};
 use serde_json::Value;
 
 use crate::{
     command::parallel,
     traverse::Dependency,
-    utils::{package_by_id, try_to_published_crate_and_new_version},
+    utils::{package_by_id, try_to_published_crate_and_new_version, workspace_package_by_dependency},
     Context,
 };
 
@@ -25,13 +25,38 @@ pub(crate) fn has_parallel_release(package: &Package, version: &semver::Version)
     version.major > 0 && version.pre.is_empty() && package.features.contains_key("unstable")
 }
 
+struct CheckPackage<'meta> {
+    package: &'meta Package,
+    dependencies: Vec<&'meta Package>,
+}
+
+type CheckKey<'meta> = (&'meta PackageId, bool);
+type SkippedChecks<'meta> = BTreeMap<CheckKey<'meta>, String>;
+
+type CheckPlan<'meta> = (
+    BTreeSet<&'meta PackageId>,
+    BTreeSet<&'meta PackageId>,
+    BTreeSet<CheckKey<'meta>>,
+);
+type RecoveryAlternative<'meta> = (
+    SkippedChecks<'meta>,
+    BTreeSet<&'meta PackageId>,
+    BTreeSet<&'meta PackageId>,
+);
+
 /// A successful check bounds the stable API, not consumers of excluded features.
 pub(crate) struct Checks<'meta> {
     policies: BTreeMap<&'meta PackageId, Policy>,
+    check_order: Vec<CheckPackage<'meta>>,
+    previously_compatible: BTreeSet<&'meta PackageId>,
     pub incompatible: BTreeSet<&'meta PackageId>,
     pub experimental_incompatible: BTreeSet<&'meta PackageId>,
-    results: BTreeMap<String, bool>,
-    skipped: BTreeSet<(&'meta PackageId, bool)>,
+    results: BTreeMap<String, anyhow::Result<bool>>,
+    completed_rejections: BTreeMap<CheckKey<'meta>, Vec<ReleaseDependency>>,
+    retried_rejections: BTreeSet<(CheckKey<'meta>, CheckPlan<'meta>)>,
+    skipped: SkippedChecks<'meta>,
+    plans: BTreeSet<CheckPlan<'meta>>,
+    recovery_alternatives: Vec<RecoveryAlternative<'meta>>,
     skip_failed_api_checks: bool,
 }
 
@@ -56,35 +81,63 @@ impl<'meta> Checks<'meta> {
                 }
             }
         }
+        let mut check_order = Vec::new();
+        if !policies.is_empty() {
+            let mut seen = BTreeSet::new();
+            for package in ctx.meta.workspace_packages() {
+                add_to_check_order(ctx, package, &mut seen, &mut check_order);
+            }
+        }
         Ok(Self {
             policies,
+            check_order,
+            previously_compatible: BTreeSet::new(),
             incompatible: BTreeSet::new(),
             experimental_incompatible: BTreeSet::new(),
             results: BTreeMap::new(),
-            skipped: BTreeSet::new(),
+            completed_rejections: BTreeMap::new(),
+            retried_rejections: BTreeSet::new(),
+            skipped: BTreeMap::new(),
+            plans: BTreeSet::new(),
+            recovery_alternatives: Vec::new(),
             skip_failed_api_checks: skip_api_check,
         })
     }
 
     pub fn is_boundary(&self, package: &Package) -> bool {
-        self.policies.contains_key(&package.id)
-            && !self.incompatible.contains(&package.id)
-            && !self.skipped.contains(&(&package.id, false))
+        self.checks_stable_api(package) && !self.incompatible.contains(&package.id)
+    }
+
+    pub fn checks_stable_api(&self, package: &Package) -> bool {
+        self.has_policy(package) && !self.skipped.contains_key(&(&package.id, false))
+    }
+
+    pub fn skipped_stable_checks(&self) -> BTreeSet<&'meta PackageId> {
+        self.skipped
+            .keys()
+            .filter_map(|&(id, experimental)| (!experimental).then_some(id))
+            .collect()
     }
 
     pub fn requires_minor_release(&self, package: &Package) -> bool {
-        self.experimental_incompatible.contains(&package.id) || self.skipped.contains(&(&package.id, true))
+        self.experimental_incompatible.contains(&package.id) || self.skipped.contains_key(&(&package.id, true))
     }
 
     pub fn has_policy(&self, package: &Package) -> bool {
         self.policies.contains_key(&package.id)
     }
 
-    pub fn uses_unstable(&self, consumer: &Package, dependency: &CargoDependency, package: &Package) -> bool {
+    pub fn uses_unstable(
+        &self,
+        consumer: &Package,
+        dependency: &CargoDependency,
+        package: &Package,
+        parallel: bool,
+    ) -> bool {
         let Some(policy) = self.policies.get(&package.id) else {
             return false;
         };
-        uses_unstable(consumer, dependency, package, &policy.unstable_features)
+        uses_unstable(consumer, dependency, package, &policy.unstable_features, parallel)
     }
 
     /// Recheck changed candidate versions until no further API boundary is rejected.
@@ -92,21 +145,31 @@ impl<'meta> Checks<'meta> {
         if self.policies.is_empty() {
             return Ok(false);
         }
+        if self.skip_failed_api_checks && !self.plans.insert(self.check_plan()) {
+            return self.try_recovery();
+        }
+        self.verify_plan(ctx, crates, false)
+    }
+
+    fn verify_plan(
+        &mut self,
+        ctx: &Context,
+        crates: &[Dependency<'meta>],
+        recheck_rejections: bool,
+    ) -> anyhow::Result<bool> {
         let parallels = parallel::Plan::new(
             crates.iter().filter_map(try_to_published_crate_and_new_version),
             ctx,
             None,
         )?;
+        let candidates: BTreeMap<_, _> = crates.iter().map(|dep| (&dep.package.id, dep)).collect();
         let dependencies: Vec<_> = ctx
             .meta
             .workspace_members
             .iter()
             .map(|id| {
                 let package = package_by_id(&ctx.meta, id);
-                let bump = crates
-                    .iter()
-                    .find(|dep| dep.package.id == package.id)
-                    .and_then(|dep| dep.mode.version_adjustment_bump());
+                let bump = candidates.get(id).and_then(|dep| dep.mode.version_adjustment_bump());
                 let next_version = bump.map_or(&package.version, |bump| &bump.next_release);
                 let latest = ctx.crates_index.crate_(&package.name)?;
                 let baseline_version = latest
@@ -125,12 +188,35 @@ impl<'meta> Checks<'meta> {
             })
             .collect::<anyhow::Result<_>>()?;
         let mut changed = false;
-        for dep in crates {
-            let package = dep.package;
+        let mut pending_bumps = BTreeSet::new();
+        let mut recovered = Vec::new();
+        // A fallback stays active if its bump makes the check inapplicable.
+        let mut skipped = self.skipped.clone();
+        let mut incomplete = BTreeMap::new();
+        let mut recoverable_rejections = Vec::new();
+        for CheckPackage {
+            package,
+            dependencies: edges,
+        } in &self.check_order
+        {
+            // Defer consumers of pending bumps and recheck prior passes once the plan settles.
+            if edges.iter().any(|dependency| pending_bumps.contains(&dependency.id))
+                || (changed && self.previously_compatible.contains(&package.id))
+            {
+                pending_bumps.insert(&package.id);
+                continue;
+            }
+            let Some(dep) = candidates.get(&package.id) else {
+                continue;
+            };
             let Some(policy) = self.policies.get(&package.id) else {
                 continue;
             };
-            if self.incompatible.contains(&package.id) {
+            let stable_rejected = self.incompatible.contains(&package.id);
+            let experimental_rejected = self.experimental_incompatible.contains(&package.id);
+            if (recheck_rejections && !stable_rejected && !experimental_rejected)
+                || (!recheck_rejections && stable_rejected)
+            {
                 continue;
             }
             let latest = ctx.crates_index.crate_(&package.name)?;
@@ -149,15 +235,14 @@ impl<'meta> Checks<'meta> {
             if parallel && !unstable_features.iter().any(|feature| feature == "unstable") {
                 unstable_features.push("unstable".into());
             }
+            let mut all_compatible = true;
             for experimental in [false, true] {
-                if self.skipped.contains(&(&package.id, experimental)) {
-                    continue;
-                }
-                if experimental
-                    && (parallel
-                        || self.incompatible.contains(&package.id)
-                        || self.experimental_incompatible.contains(&package.id))
-                {
+                let rejected = if experimental {
+                    experimental_rejected
+                } else {
+                    stable_rejected
+                };
+                if (experimental && (parallel || stable_rejected)) || rejected != recheck_rejections {
                     continue;
                 }
                 let request = ReleaseRequest {
@@ -173,78 +258,333 @@ impl<'meta> Checks<'meta> {
                     )?,
                     experimental,
                 };
-                let request = serde_json::to_string(&request)?;
-                let compatible = match self.results.get(&request) {
-                    Some(result) => *result,
-                    None => {
-                        log::info!(
-                            "Checking {} API compatibility of '{}' against {} (experimental features: {})",
-                            if experimental { "experimental" } else { "stable" },
-                            package.name,
-                            baseline_revision,
-                            unstable_features.join(", ")
-                        );
-                        let compatible = (|| {
-                            let mut child = Command::new(&policy.command[0])
-                                .args(&policy.command[1..])
-                                .current_dir(&ctx.root)
-                                .stdin(Stdio::piped())
-                                .spawn()
-                                .context("Could not start API checker")?;
-                            let input_result = child
-                                .stdin
-                                .take()
-                                .context("API checker stdin was not piped")?
-                                .write_all(request.as_bytes());
-                            let status = child.wait().context("Could not wait for API checker")?;
-                            input_result.context("Could not send the API check request")?;
-                            match status.code() {
-                                Some(0) => Ok(true),
-                                Some(10) => Ok(false),
-                                _ => bail!(
-                                    "API checker for '{}' failed ({status}); expected exit 0 (compatible) or 10 (incompatible)",
-                                    package.name
-                                ),
-                            }
-                        })().with_context(|| format!(
-                            "API checker for '{}' could not complete against '{}'",
-                            package.name,
-                            baseline_revision
-                        ));
-                        let compatible = match compatible {
-                            Ok(compatible) => compatible,
-                            Err(err) if self.skip_failed_api_checks => {
-                                log::warn!(
-                                    "Skipping incomplete {} API check for '{}'; using conservative version and dependency rules: {err:#}",
-                                    if experimental { "experimental" } else { "stable" },
-                                    package.name
-                                );
-                                changed |= self.skipped.insert((&package.id, experimental));
-                                continue;
-                            }
-                            Err(err) => return Err(err).context(
-                                "If the old release cannot build (for example, missing forwarded Cargo features), and this release fixes it, manually review compatibility and retry cargo smart-release with --no-api-check. This only skips checks that cannot complete for this invocation and uses conservative version and dependency rules for them; completed compatibility and incompatibility verdicts are retained. Check the dry-run plan first; a failed build does not establish API compatibility."
+                let request_json = serde_json::to_string(&request)?;
+                let result = self.results.entry(request_json.clone()).or_insert_with(|| {
+                    log::info!(
+                        "Checking {} API compatibility of '{}' against {} (experimental features: {})",
+                        if experimental { "experimental" } else { "stable" },
+                        package.name,
+                        baseline_revision,
+                        unstable_features.join(", ")
+                    );
+                    (|| {
+                        let mut child = Command::new(&policy.command[0])
+                            .args(&policy.command[1..])
+                            .current_dir(&ctx.root)
+                            .stdin(Stdio::piped())
+                            .spawn()
+                            .context("Could not start API checker")?;
+                        let input_result = child
+                            .stdin
+                            .take()
+                            .context("API checker stdin was not piped")?
+                            .write_all(request_json.as_bytes());
+                        let status = child.wait().context("Could not wait for API checker")?;
+                        input_result.context("Could not send the API check request")?;
+                        match status.code() {
+                            Some(0) => Ok(true),
+                            Some(10) => Ok(false),
+                            _ => bail!(
+                                "API checker for '{}' failed ({status}); expected exit 0 (compatible) or 10 (incompatible)",
+                                package.name
                             ),
-                        };
-                        self.results.insert(request, compatible);
-                        compatible
+                        }
+                    })().with_context(|| format!(
+                        "API checker for '{}' could not complete against '{}'",
+                        package.name,
+                        baseline_revision
+                    ))
+                });
+                let key = (&package.id, experimental);
+                let compatible = match result {
+                    Ok(compatible) => *compatible,
+                    Err(_)
+                        if !recheck_rejections
+                            && self.skip_failed_api_checks
+                            && self.completed_rejections.contains_key(&key) =>
+                    {
+                        false
+                    }
+                    Err(_) => {
+                        all_compatible = false;
+                        incomplete.insert(key, request_json);
+                        continue;
                     }
                 };
-                if !compatible {
-                    if experimental {
-                        log::info!(
-                            "Experimental API of '{}' requires at least a minor release",
-                            package.name
-                        );
-                        changed |= self.experimental_incompatible.insert(&package.id);
-                    } else {
-                        log::info!("Stable API of '{}' requires a breaking release", package.name);
-                        changed |= self.incompatible.insert(&package.id);
+                let other_packages = || {
+                    request
+                        .dependencies
+                        .iter()
+                        .filter(|dependency| dependency.name != request.package)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                };
+                if recheck_rejections {
+                    if compatible
+                        && self
+                            .completed_rejections
+                            .get(&key)
+                            .is_some_and(|previous| *previous != other_packages())
+                    {
+                        recoverable_rejections.push(key);
                     }
+                    continue;
+                }
+                if compatible {
+                    let below_required_bump = if experimental {
+                        (next_version.major, next_version.minor) == (baseline_version.major, baseline_version.minor)
+                    } else {
+                        !crate::version::rhs_is_breaking_bump_for_lhs(&baseline_version, next_version)
+                    };
+                    if below_required_bump {
+                        self.completed_rejections.remove(&key);
+                    }
+                    if skipped.contains_key(&key) {
+                        recovered.push(key);
+                    }
+                } else {
+                    if result.is_ok() {
+                        self.completed_rejections.insert(key, other_packages());
+                    }
+                    all_compatible = false;
+                    skipped.remove(&key);
+                    changed |= if experimental {
+                        self.experimental_incompatible.insert(&package.id)
+                    } else {
+                        self.incompatible.insert(&package.id)
+                    };
+                    pending_bumps.insert(&package.id);
+                    break;
+                }
+            }
+            if !recheck_rejections {
+                if all_compatible {
+                    self.previously_compatible.insert(&package.id);
+                } else {
+                    self.previously_compatible.remove(&package.id);
                 }
             }
         }
-        Ok(changed)
+        if changed {
+            self.skipped = skipped;
+            return Ok(true);
+        }
+        if recheck_rejections && recoverable_rejections.into_iter().any(|key| self.retry_rejection(key)) {
+            return Ok(true);
+        }
+        if !self.skip_failed_api_checks {
+            if let Some(request) = incomplete.values().next() {
+                if !recheck_rejections
+                    && (!self.incompatible.is_empty() || !self.experimental_incompatible.is_empty())
+                    && self.verify_plan(ctx, crates, true)?
+                {
+                    return Ok(true);
+                }
+                return self.results.remove(request).expect("cached incomplete check").context(
+                    "If the old release cannot build (for example, missing forwarded Cargo features), and this release fixes it, manually review compatibility and retry cargo smart-release with --no-api-check. This only skips checks that cannot complete for this invocation and uses conservative version and dependency rules for them; completed compatibility and incompatibility verdicts are retained. Check the dry-run plan first; a failed build does not establish API compatibility."
+                );
+            }
+        }
+        if recheck_rejections {
+            for ((id, experimental), request) in incomplete {
+                let err = self.results[&request].as_ref().unwrap_err();
+                log::warn!(
+                    "Skipping incomplete final {} API check for '{}'; keeping the bump required by the earlier incompatibility: {err:#}",
+                    if experimental { "experimental" } else { "stable" },
+                    package_by_id(&ctx.meta, id).name
+                );
+            }
+            return Ok(false);
+        }
+        for CheckPackage {
+            package, dependencies, ..
+        } in &self.check_order
+        {
+            if dependencies
+                .iter()
+                .any(|dependency| pending_bumps.contains(&dependency.id))
+            {
+                pending_bumps.insert(&package.id);
+                continue;
+            }
+            // Try a package's minor fallback before assuming its stable API also breaks.
+            let mut added_experimental = false;
+            for experimental in [true, false] {
+                let key = (&package.id, experimental);
+                let Some(request) = incomplete.get(&key) else { continue };
+                let new = !skipped.contains_key(&key);
+                let err = format!("{:#}", self.results[request].as_ref().unwrap_err());
+                if new && !experimental && added_experimental {
+                    let mut alternative = skipped.clone();
+                    alternative.remove(&(&package.id, true));
+                    alternative.insert(key, err);
+                    self.recovery_alternatives
+                        .push((alternative, BTreeSet::new(), BTreeSet::new()));
+                    continue;
+                }
+                skipped.insert(key, err);
+                if new {
+                    pending_bumps.insert(&package.id);
+                    added_experimental = experimental;
+                }
+            }
+        }
+        // Try newly required fallbacks before withdrawing one that could be keeping a check buildable.
+        if self.skipped.keys().ne(skipped.keys()) {
+            let added = skipped.iter().filter(|(key, _)| !self.skipped.contains_key(key));
+            if added.clone().count() > 1 {
+                // One fallback can make the other incomplete checks pass.
+                for (&key, reason) in added.rev() {
+                    let mut alternative = self.skipped.clone();
+                    alternative.insert(key, reason.clone());
+                    self.recovery_alternatives
+                        .push((alternative, BTreeSet::new(), BTreeSet::new()));
+                }
+            }
+            self.apply_fallbacks(skipped);
+            return Ok(true);
+        }
+        self.skipped = skipped;
+        if !recovered.is_empty() {
+            // Try stable recoveries first, retaining other candidates if this path cycles.
+            recovered.sort_by_key(|&(_, experimental)| experimental);
+            for key in recovered.into_iter().rev() {
+                let mut alternative = self.skipped.clone();
+                alternative.remove(&key);
+                if !self.incompatible.is_empty() {
+                    self.recovery_alternatives.push((
+                        alternative.clone(),
+                        self.incompatible.clone(),
+                        self.experimental_incompatible.clone(),
+                    ));
+                }
+                if !self.experimental_incompatible.is_empty() {
+                    self.recovery_alternatives.push((
+                        alternative.clone(),
+                        BTreeSet::new(),
+                        self.experimental_incompatible.clone(),
+                    ));
+                }
+                self.recovery_alternatives
+                    .push((alternative, BTreeSet::new(), BTreeSet::new()));
+            }
+            return self.try_recovery();
+        }
+        // A rejection sets a version floor. The final request must still be able to complete.
+        if (!self.incompatible.is_empty() || !self.experimental_incompatible.is_empty())
+            && self.verify_plan(ctx, crates, true)?
+        {
+            return Ok(true);
+        }
+        for id in &self.incompatible {
+            log::info!(
+                "Stable API of '{}' requires a breaking release",
+                package_by_id(&ctx.meta, id).name
+            );
+        }
+        for id in &self.experimental_incompatible {
+            log::info!(
+                "Experimental API of '{}' requires at least a minor release",
+                package_by_id(&ctx.meta, id).name
+            );
+        }
+        for (&(id, experimental), err) in &self.skipped {
+            log::warn!(
+                "Skipping incomplete {} API check for '{}'; using conservative version and dependency rules: {err}",
+                if experimental { "experimental" } else { "stable" },
+                package_by_id(&ctx.meta, id).name
+            );
+        }
+        Ok(false)
+    }
+
+    fn check_plan(&self) -> CheckPlan<'meta> {
+        (
+            self.incompatible.clone(),
+            self.experimental_incompatible.clone(),
+            self.skipped.keys().copied().collect(),
+        )
+    }
+
+    fn retry_rejection(&mut self, key: CheckKey<'meta>) -> bool {
+        // A passing check after other packages changed can justify trying the lower candidate again.
+        let original = self.check_plan();
+        let mut reduced = original.clone();
+        let (id, experimental) = key;
+        if experimental {
+            reduced.1.remove(id);
+        } else {
+            reduced.0.remove(id);
+        }
+        if self.plans.contains(&reduced) || !self.retried_rejections.insert((key, original.clone())) {
+            return false;
+        }
+        self.plans.remove(&original);
+        (self.incompatible, self.experimental_incompatible, _) = reduced;
+        true
+    }
+
+    fn try_recovery(&mut self) -> anyhow::Result<bool> {
+        while let Some((skipped, stable, experimental)) = self.recovery_alternatives.pop() {
+            let plan = (stable, experimental, skipped.keys().copied().collect());
+            if !self.plans.contains(&plan) {
+                self.skipped = skipped;
+                (self.incompatible, self.experimental_incompatible, _) = plan;
+                return Ok(true);
+            }
+        }
+        bail!("API checker failures did not settle on a release plan as proposed dependency versions changed");
+    }
+
+    fn apply_fallbacks(&mut self, skipped: SkippedChecks<'meta>) {
+        // Verdicts from the old plan can change when a fallback changes dependency versions.
+        self.skipped = skipped;
+        self.incompatible.clear();
+        self.experimental_incompatible.clear();
+    }
+}
+
+fn workspace_dependencies<'a>(
+    ctx: &'a Context,
+    package: &'a Package,
+) -> impl Iterator<Item = (&'a CargoDependency, &'a Package)> {
+    package.dependencies.iter().filter_map(|edge| {
+        let dependency = workspace_package_by_dependency(&ctx.meta, edge)?;
+        Some((edge, dependency))
+    })
+}
+
+fn reaches_package<'a>(
+    ctx: &'a Context,
+    package: &'a Package,
+    target: &PackageId,
+    seen: &mut BTreeSet<&'a PackageId>,
+) -> bool {
+    &package.id == target
+        || (seen.insert(&package.id)
+            && workspace_dependencies(ctx, package)
+                .any(|(_, dependency)| reaches_package(ctx, dependency, target, seen)))
+}
+
+fn add_to_check_order<'a>(
+    ctx: &'a Context,
+    package: &'a Package,
+    seen: &mut BTreeSet<&'a PackageId>,
+    order: &mut Vec<CheckPackage<'a>>,
+) {
+    if seen.insert(&package.id) {
+        let dependencies: Vec<_> = workspace_dependencies(ctx, package)
+            .filter_map(|(edge, dependency)| {
+                // Dev edges can inform a checker, but may not override a normal dependency's order.
+                (edge.kind != DependencyKind::Development
+                    || !reaches_package(ctx, dependency, &package.id, &mut BTreeSet::new()))
+                .then_some(dependency)
+            })
+            .collect();
+        for dependency in &dependencies {
+            add_to_check_order(ctx, dependency, seen, order);
+        }
+        order.push(CheckPackage { package, dependencies });
     }
 }
 
@@ -303,7 +643,7 @@ pub(crate) fn dependency_uses_unstable(
     package: &Package,
 ) -> anyhow::Result<bool> {
     Ok(Policy::from_package(package)?
-        .is_some_and(|policy| uses_unstable(consumer, dependency, package, &policy.unstable_features)))
+        .is_some_and(|policy| uses_unstable(consumer, dependency, package, &policy.unstable_features, false)))
 }
 
 fn uses_unstable(
@@ -311,7 +651,15 @@ fn uses_unstable(
     dependency: &CargoDependency,
     package: &Package,
     unstable_features: &[String],
+    parallel: bool,
 ) -> bool {
+    if parallel {
+        return parallel::requests_experimental(
+            dependency,
+            package,
+            consumer.features.values().flatten().map(String::as_str),
+        );
+    }
     let dependency_name = dependency.rename.as_deref().unwrap_or(&dependency.name);
     let mut pending = dependency.features.clone();
     if dependency.uses_default_features {
