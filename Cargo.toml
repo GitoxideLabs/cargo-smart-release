@@ -64,7 +64,7 @@ reqwest = { version = "0.13.4", default-features = false, features = [
 cargo_toml = "1.0.0"
 winnow = "1.0.4"
 git-conventional = "1.1.0"
-jiff = "0.2.32"
+jiff = "1.0.2"
 serde_json = "1.0.150"
 cargo-smart-release-core = { version = "^0.1.0", path = "cargo-smart-release-core" }
 pulldown-cmark = { version = "0.13.6", default-features = false }
