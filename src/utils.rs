@@ -208,8 +208,9 @@ pub fn component_to_bytes(c: Utf8Component<'_>) -> &[u8] {
     }
 }
 
-pub fn time_to_zoned_time(time: gix::date::Time) -> anyhow::Result<jiff::Zoned> {
-    Ok(jiff::Timestamp::new(time.seconds, 0)?.to_zoned(jiff::tz::Offset::from_seconds(time.offset)?.to_time_zone()))
+pub fn time_to_zoned_time(time: gix::date::Time) -> anyhow::Result<jiff::ZonedDateTime> {
+    Ok(jiff::Timestamp::new(time.seconds, 0)?
+        .to_zoned_datetime(jiff::tz::Offset::from_seconds(time.offset)?.to_time_zone()))
 }
 
 #[cfg(test)]

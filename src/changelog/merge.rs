@@ -356,7 +356,7 @@ enum Insertion {
 
 fn find_target_section(
     wanted: &Version,
-    wanted_date: &Option<jiff::Zoned>,
+    wanted_date: &Option<jiff::ZonedDateTime>,
     sections: &[Section],
     first_release_index: usize,
 ) -> Insertion {

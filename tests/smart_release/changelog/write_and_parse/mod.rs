@@ -30,7 +30,7 @@ fn issue_30_body_with_unordered_list_does_not_flatten() -> Result {
         sections: vec![Section::Release {
             heading_level: 2,
             version_prefix: Section::DEFAULT_PREFIX.into(),
-            date: Some(jiff::Timestamp::new(0, 0)?.to_zoned(jiff::tz::TimeZone::UTC)),
+            date: Some(jiff::Timestamp::new(0, 0)?.to_zoned_datetime(jiff::tz::TimeZone::UTC)),
             name: changelog::Version::Semantic("1.0.0".parse()?),
             removed_messages: vec![],
             segments: vec![section::Segment::Conventional(section::segment::Conventional {
@@ -150,7 +150,7 @@ fn conventional_write_empty_messages() -> Result {
         sections: vec![Section::Release {
             heading_level: 4,
             version_prefix: Section::DEFAULT_PREFIX.into(),
-            date: Some(jiff::Timestamp::new(0, 0)?.to_zoned(jiff::tz::TimeZone::UTC)),
+            date: Some(jiff::Timestamp::new(0, 0)?.to_zoned_datetime(jiff::tz::TimeZone::UTC)),
             name: changelog::Version::Semantic("1.0.2-beta.2".parse()?),
             removed_messages: vec![second_message],
             segments: vec![section::Segment::Conventional(section::segment::Conventional {
@@ -232,7 +232,7 @@ fn all_section_types_round_trips_lossy() -> Result {
                 heading_level: 4,
                 version_prefix: "".into(),
                 removed_messages: vec![],
-                date: Some(jiff::Timestamp::new(0, 0)?.to_zoned(jiff::tz::TimeZone::UTC)),
+                date: Some(jiff::Timestamp::new(0, 0)?.to_zoned_datetime(jiff::tz::TimeZone::UTC)),
                 name: changelog::Version::Semantic("1.0.2-beta.2".parse()?),
                 segments: vec![
                     section::Segment::User {
