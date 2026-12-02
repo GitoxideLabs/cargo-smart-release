@@ -274,3 +274,113 @@ EOF
     )
   )
 )
+
+if [[ -n ${CARGO_REGISTRIES_REHEARSAL_INDEX:-} ]]; then
+  title "publish and consume a release rehearsal"
+  (sandbox
+    set-static-git-environment
+    set -o pipefail
+    work="$PWD"
+    trap 'rm -rf -- "$work"' EXIT
+    export CARGO_HOME="$work/cargo-home"
+    mkdir -p "$CARGO_HOME" source/{api,client}/src consumer/{.cargo,src}
+    cat > "$CARGO_HOME/config.toml" <<'EOF'
+[registries.rehearsal]
+credential-provider = "cargo:token"
+EOF
+
+    curl --fail --silent --show-error --retry 30 --retry-connrefused --retry-delay 1 \
+      --max-time 5 "${CARGO_REGISTRIES_REHEARSAL_INDEX#sparse+}config.json" >/dev/null
+
+    # Each run can use the same registry without colliding with earlier uploads.
+    suffix=$(printf '%s' "${work##*.}" | tr '[:upper:]' '[:lower:]')
+    api="csr-journey-api-$suffix"
+    client="csr-journey-client-$suffix"
+    cd source
+    cat > Cargo.toml <<'EOF'
+[workspace]
+members = ["api", "client"]
+resolver = "2"
+EOF
+    cat > api/Cargo.toml <<EOF
+[package]
+name = "$api"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "API fixture for the release journey"
+
+[features]
+unstable = []
+
+[package.metadata.smart-release]
+api-check = ["bash", "check-api.sh"]
+EOF
+    cat > client/Cargo.toml <<EOF
+[package]
+name = "$client"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Client fixture for the release journey"
+
+[dependencies]
+api = { package = "$api", version = "1.0.0", path = "../api" }
+EOF
+    cat > api/src/lib.rs <<'EOF'
+mod stable;
+pub use stable::Stable;
+
+#[cfg(feature = "unstable")]
+pub fn before() {}
+EOF
+    printf '%s\n' 'pub struct Stable(pub u8);' > api/src/stable.rs
+    printf '%s\n' 'pub fn make() -> api::Stable { api::Stable(0) }' > client/src/lib.rs
+    cat > check-api.sh <<'EOF'
+set -euo pipefail
+baseline=$(jq -er 'select(.unstable_features == ["unstable"]) | .baseline_revision')
+git show "$baseline:api/src/stable.rs" | diff -u - api/src/stable.rs || exit 10
+EOF
+    init-git-repo >/dev/null 2>&1
+    git tag "$api/v1.0.0"
+    git tag "$api/v0.1.0"
+    git tag "$client/v0.1.0"
+    sed 's/fn before()/fn after()/' api/src/lib.rs > api/src/renamed
+    mv api/src/renamed api/src/lib.rs
+    git commit -qm 'refactor!: rename the experimental API' -- api/src/lib.rs
+    printf '%s\n' 'pub fn make() -> api::Stable { api::Stable(1) }' > client/src/lib.rs
+    git commit -qm 'fix: return the corrected value' -- client/src/lib.rs
+    refs=$(git show-ref)
+
+    stepn "publish the stable API, experimental companion, and dependent client"
+    "$exe" smart-release "$api" "$client" --dry-run-registry rehearsal --no-changelog --no-bump-on-demand \
+      > "$work/consumer/.cargo/config.toml"
+    expect_equals "$refs" "$(git show-ref)"
+    expect_run 0 test -z "$(git status --porcelain)"
+
+    cd "$work/consumer"
+    cat > Cargo.toml <<EOF
+[package]
+name = "journey-consumer"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+client = { package = "$client", version = "=0.1.1", registry = "rehearsal" }
+stable = { package = "$api", version = "=1.0.1", registry = "rehearsal" }
+experimental = { package = "$api", version = "=0.2.0", registry = "rehearsal" }
+EOF
+    cat > src/main.rs <<'EOF'
+fn main() {
+    let _: stable::Stable = client::make();
+    experimental::after();
+}
+EOF
+    it "builds a separate consumer with the three published versions" &&
+      expect_run 0 cargo check
+    metadata=$(cargo metadata --locked --format-version 1)
+    it "omits the unstable feature from the stable artifact" &&
+      expect_run 0 jq -e --arg api "$api" \
+        'any(.packages[]; .name == $api and .version == "1.0.1" and (.features | has("unstable") | not))' <<< "$metadata"
+  )
+fi

@@ -226,7 +226,7 @@ pub(super) fn create_tag(
     git::create_version_tag(package, companion, commit, Some(message), ctx, options)
 }
 
-pub(super) fn resume(ctx: &Context, options: &Options) -> anyhow::Result<bool> {
+pub(super) fn resume(ctx: &Context, directory: &Path, options: &Options) -> anyhow::Result<bool> {
     let [name] = ctx.crate_names.as_slice() else {
         return Ok(false);
     };
@@ -258,10 +258,13 @@ pub(super) fn resume(ctx: &Context, options: &Options) -> anyhow::Result<bool> {
     }) {
         return Ok(false);
     }
-    super::assure_working_tree_is_unchanged(Options {
-        allow_dirty: false,
-        ..options.clone()
-    })?;
+    super::assure_working_tree_is_unchanged(
+        directory,
+        &Options {
+            allow_dirty: false,
+            ..options.clone()
+        },
+    )?;
     let marker = format!("{MARKER_PREFIX}{version}");
     let already_published = entry
         .versions()
@@ -357,7 +360,7 @@ pub(super) fn resume(ctx: &Context, options: &Options) -> anyhow::Result<bool> {
         (companion, manifest, source)
     };
     if already_published.is_none() {
-        cargo::publish_crate(package, &manifest, true, true, false, None, options.clone())?;
+        cargo::publish_crate(package, &manifest, directory, true, false, None, options.clone())?;
     }
     let mut tags = vec![stable_tag.detach().name];
     tags.extend(create_tag(
@@ -515,13 +518,16 @@ impl<'a> Plan<'a> {
                         package.features.values().flatten().map(String::as_str),
                     )
                 });
-                if !normal_or_build && (!routed || !versioned_dev_dependency(ctx, package, dependency)?) {
+                if !normal_or_build
+                    && (!(routed || options.dry_run_registry.is_some())
+                        || !versioned_dev_dependency(ctx, package, dependency)?)
+                {
                     continue;
                 }
                 if routed {
                     self.required_companion(package, target, ctx, options)?;
                 }
-                if self.published.contains_key(target.name.as_str()) && (normal_or_build || routed) {
+                if self.published.contains_key(target.name.as_str()) {
                     required.insert(target.name.as_str());
                 }
             }
@@ -599,11 +605,15 @@ impl<'a> Plan<'a> {
         options: &Options,
         staging: &Path,
     ) -> anyhow::Result<Option<(PathBuf, Option<PathBuf>)>> {
-        if !self.needs_staging(package) {
+        if options.dry_run_registry.is_none() && !self.needs_staging(package) {
             return Ok(None);
         }
         let target = staging.join("cargo");
-        let current_version = if options.dry_run { &package.version } else { version };
+        let current_version = if options.dry_run && options.dry_run_registry.is_none() {
+            &package.version
+        } else {
+            version
+        };
         let status = Command::new("cargo")
             .current_dir(&ctx.root)
             .args([
@@ -720,10 +730,15 @@ impl<'a> Plan<'a> {
                 }
                 let mut dependency = InlineTable::new();
                 dependency.insert("package", package.name.as_str().into());
-                dependency.insert(
-                    "version",
-                    format!("^{}.{}.{}", version.major, version.minor, version.patch).into(),
-                );
+                if let Some(registry) = &options.dry_run_registry {
+                    dependency.insert("version", format!("={version}").into());
+                    dependency.insert("registry", registry.as_str().into());
+                } else {
+                    dependency.insert(
+                        "version",
+                        format!("^{}.{}.{}", version.major, version.minor, version.patch).into(),
+                    );
+                }
                 dependencies.insert(STABLE_ALIAS, value(dependency));
             }
             debug_assert_eq!(companion.major, 0);
@@ -768,7 +783,16 @@ impl<'a> Plan<'a> {
                     .filter(|target| requests_experimental(dependency, target, forwarding.iter().map(String::as_str)))
                 {
                     let candidate = self.required_companion(package, target, ctx, options)?;
-                    entry.insert("version", value(format!("^{candidate}")));
+                    if let Some(registry) = options
+                        .dry_run_registry
+                        .as_ref()
+                        .filter(|_| self.companion(target).is_some())
+                    {
+                        entry.insert("version", value(format!("={candidate}")));
+                        entry.insert("registry", value(registry));
+                    } else {
+                        entry.insert("version", value(format!("^{candidate}")));
+                    }
                     if entry.get("default-features").and_then(Item::as_bool) == Some(false) {
                         let features = entry.entry("features").or_insert(value(Array::new()));
                         let features = features.as_array_mut().context("Expected a dependency feature array")?;
@@ -781,7 +805,14 @@ impl<'a> Plan<'a> {
                     continue;
                 }
                 // Dry runs stage the original source, before stable path requirements are adjusted.
-                if options.dry_run {
+                if let Some(registry) = &options.dry_run_registry {
+                    if let Some(next) = crate::utils::workspace_package_by_dependency(&ctx.meta, dependency)
+                        .and_then(|target| self.published.get(target.name.as_str()))
+                    {
+                        entry.insert("version", value(format!("={next}")));
+                        entry.insert("registry", value(registry));
+                    }
+                } else if options.dry_run {
                     if let (Some(next), Some(requirement)) =
                         (self.published.get(name), entry.get("version").and_then(Item::as_str))
                     {
@@ -896,7 +927,7 @@ fn versioned_dev_dependency(
     Ok(false)
 }
 
-fn requests_experimental<'a>(
+pub(crate) fn requests_experimental<'a>(
     dependency: &cargo_metadata::Dependency,
     target: &Package,
     forwarding: impl Iterator<Item = &'a str>,

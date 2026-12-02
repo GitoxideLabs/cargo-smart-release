@@ -36,6 +36,17 @@ jobs:
       matrix:
         os: ["ubuntu-latest", "windows-latest", "macos-latest"]
     runs-on: ${{ matrix.os }}
+    services:
+      kellnr:
+        image: ${{ matrix.os == 'ubuntu-latest' && 'ghcr.io/kellnr/kellnr-minimal:7.4.0@sha256:32aaa8b3ef81b369a6db912230eae4cc11116f7fd1c861a73b3f8177afe0bce5' || '' }}
+        options: --health-interval 2s # The image defaults to five minutes.
+        ports:
+          - 127.0.0.1:8000:8000
+        env:
+          KELLNR_LOCAL__IP: 0.0.0.0
+          KELLNR_ORIGIN__HOSTNAME: 127.0.0.1
+          # This token is only for the disposable registry on this runner.
+          KELLNR_SETUP__ADMIN_TOKEN: SmartReleaseJourneyTokenOnly0001
     steps:
     - name: Checkout repository
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,6 +64,9 @@ jobs:
       run: cargo test --workspace --no-default-features
     - name: Journey
       if: ${{ matrix.os != 'windows-latest' }} # on windows, journey tests don't run yet and it's not important enough right now
+      env:
+        CARGO_REGISTRIES_REHEARSAL_INDEX: ${{ matrix.os == 'ubuntu-latest' && 'sparse+http://127.0.0.1:8000/api/v1/crates/' || '' }}
+        CARGO_REGISTRIES_REHEARSAL_TOKEN: SmartReleaseJourneyTokenOnly0001
       run: just ci-test
 
   lockfile:

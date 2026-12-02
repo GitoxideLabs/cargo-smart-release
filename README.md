@@ -73,6 +73,72 @@ release detection, changelog history, and API baselines.
 
 There are various other options that shouldn't be needed in the common case, use `cargo smart-release --help` to see them.
 
+### Rehearse a release against a local registry
+
+Use `cargo smart-release --dry-run-registry rehearsal <crate>` to publish the
+planned versions, including experimental companions, to a running local Cargo
+registry. Smart-release prepares the release in a temporary checkout. It applies
+manifest and changelog updates there, runs the usual API checks and Cargo
+verification, and skips release commits, tags, pushes, and GitHub releases.
+The plan uses the usual crates.io baselines. Pass `--update-crates-index` to
+refresh them. Dependencies being released together use their exact rehearsal
+versions from the local registry. Other dependencies keep their configured sources.
+
+Kellnr requires a token to publish. For a local rehearsal, allow anonymous reads
+and bind the registry to loopback. Run this in a separate terminal with a fresh
+data directory. Copy the printed token for Cargo and stop Kellnr with Ctrl-C
+when you're done. [Kellnr documentation](https://kellnr.io/documentation)
+
+```sh
+token=$(openssl rand -hex 32)
+printf '%s\n' "$token"
+KELLNR_SETUP__ADMIN_TOKEN="$token" kellnr start \
+  --registry-data-dir /path/to/rehearsals \
+  --local-ip 127.0.0.1 --origin-hostname 127.0.0.1 \
+  --registry-auth-required false
+```
+
+Kellnr uses `KELLNR_SETUP__ADMIN_TOKEN` only when it creates the admin account.
+For an existing data directory, sign in to the Kellnr web UI and create a token
+under **Settings → Tokens** using an account with publish access.
+
+Configure the named registry in your Cargo home so the release workspace and any
+consumer can see it.
+
+```toml
+# ~/.cargo/config.toml
+[registries.rehearsal]
+index = "sparse+http://127.0.0.1:8000/api/v1/crates/"
+credential-provider = "cargo:token"
+```
+
+Run `cargo login --registry rehearsal` in the release terminal and paste the
+token when prompted. For a one-off run or CI, set
+`CARGO_REGISTRIES_REHEARSAL_TOKEN` in the environment instead. The sparse index
+and its configured publish API must both use loopback addresses. The index must
+serve `config.json` without authentication.
+
+In a separate consumer project, merge the printed Cargo configuration into
+`.cargo/config.toml`, then add the exact uploaded version and build it. The
+`[patch.crates-io]` entries let crates.io dependencies use the rehearsal versions
+too, so Cargo can share a crate across both dependency paths.
+
+```sh
+cargo add --registry rehearsal 'your-crate@=1.2.3'
+cargo check
+```
+
+The registry keeps successful uploads even if a later upload fails. Cargo rejects
+versions that already exist there. To rehearse the same versions again, start a
+registry with a fresh data directory and a different index URL so Cargo uses a
+fresh cache for those versions. Set Kellnr's `--local-port` and `--origin-port`
+to the new port and update `registries.rehearsal.index` accordingly.
+
+To include the publish-and-consume journey test against your running registry,
+set `CARGO_REGISTRIES_REHEARSAL_INDEX` to its sparse index URL and
+`CARGO_REGISTRIES_REHEARSAL_TOKEN` to a publish token before running `just ci-test`.
+The test uses unique fixture crate names for each run.
+
 ### Parallel experimental releases
 
 A crate with a planned major-positive version and an `unstable` Cargo feature is
@@ -87,8 +153,8 @@ rewrites paths requesting experimental features to the companion version in
 the published manifest. Use `package.metadata.smart-release.unstable-features`
 to declare additional experimental features that should be absent in the stable
 package, including when the crate has no API checker. Routing and upload order
-are checked before the release commit. Companion publication requires crates.io
-as the effective Cargo registry.
+are checked before the release commit. Companion publication uses crates.io in
+production and the selected local registry during a rehearsal.
 
 The stable tags point to the release commit. Smart-release prepares one child
 commit with the companion manifests at their original paths and publishes from
@@ -163,8 +229,10 @@ members are not recursively compared. The default audit is not recursive.
 
 Stable incompatibility requires a breaking release. A parallel `0.x` companion
 always starts a new minor series, so experimental changes do not set the stable
-version increment. Explicit major bumps and breaking commits retain their
-stronger release intent.
+version increment. With automatic version bumps, configured API checks determine
+whether a breaking commit requires a breaking stable release. The commit keeps its breaking
+marker in the changelog. Use an explicit major bump for changes the checker
+cannot detect, such as breaking behavior with the same signatures.
 
 For crates using a single release series, the full comparison enables all declared
 `unstable-features` together on each supported profile and includes experimental
@@ -288,9 +356,9 @@ failures or missing executables, fall back to conservative handling. A failed
 stable comparison loses its API boundary and uses the existing conservative
 version and dependency rules. A failed experimental comparison requires at least
 a minor release, since patch compatibility could not be established, while a
-completed stable comparison remains effective. Each failed comparison is skipped
-for the rest of that invocation; other comparisons keep running and completed
-results are rechecked when candidate versions change.
+completed stable comparison remains effective. Smart-release retries a comparison
+when the release plan changes its inputs and uses conservative handling if the
+comparison remains incomplete in the final plan.
 
 This can produce larger bumps and leaves compatibility unverified for incomplete
 checks. Review the API changes manually before using it; a build failure is not a
@@ -299,11 +367,13 @@ stays enabled, and the next invocation attempts all checkers again, aborting on
 failures unless this flag is supplied. Checker tool or build failures suggest
 this override; completed incompatibility findings keep their required bumps.
 
-Direct breaking conventional commits retain their breaking bumps. Crates without
-this metadata retain conservative dependency propagation. Consumers that enable an
-excluded feature, including defaults, aliases, and feature forwarding, retain
-conservative bumps unless they establish their own checked API boundary. A
-compatible boundary still receives a patch release when its dependencies change.
+Breaking conventional commits trigger conservative breaking bumps when a crate has
+no stable API check or its stable check could not complete under `--no-api-check`.
+Crates without this metadata retain conservative dependency propagation.
+Consumers that enable an excluded feature, including defaults, aliases, and
+feature forwarding, retain conservative bumps unless they establish their own
+checked API boundary. A compatible boundary still receives a patch release when
+its dependencies change.
 Publishing stable crates still requires `--auto-publish-of-stable-crates` unless
 they were selected explicitly.
 

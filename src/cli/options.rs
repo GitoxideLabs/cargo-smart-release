@@ -72,6 +72,11 @@ pub enum SubCommands {
         #[clap(long, help_heading = Some("CUSTOMIZATION"))]
         dry_run_cargo_publish: bool,
 
+        /// Publish the planned packages to a running local Cargo registry for end-to-end testing.
+        /// The registry must have a loopback sparse index and publish API. The source checkout is left untouched.
+        #[clap(long, value_name = "NAME", conflicts_with_all = ["execute", "dry_run_cargo_publish", "registry", "no_publish"], help_heading = Some("CUSTOMIZATION"))]
+        dry_run_registry: Option<String>,
+
         /// Always bump versions as specified by --bump or --bump-dependencies even if this is not required
         /// to publish a new version to crates.io.
         ///

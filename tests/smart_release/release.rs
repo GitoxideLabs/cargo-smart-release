@@ -1219,3 +1219,139 @@ fn release(root: &Path, bump: &str, args: &[&str]) -> std::io::Result<std::proce
         .args(args)
         .output()
 }
+
+#[test]
+#[cfg(unix)]
+fn local_registry_rehearsal_stages_the_release_and_leaves_the_checkout_untouched() -> gix_testtools::Result {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        os::unix::fs::PermissionsExt,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("source");
+    fs::create_dir(&root)?;
+    let manifest =
+        "[package]\nname = \"csr-rehearsal\"\nversion = \"1.0.0\"\nedition = \"2021\"\n[features]\nunstable = []\n";
+    write(&root, "Cargo.toml", manifest)?;
+    write(&root, "src/lib.rs", "pub fn stable() {}\n")?;
+    write(&root, ".gitignore", "/Cargo.lock\n/target/\n/.cargo/\n/generated/\n")?;
+    fs::create_dir(root.join("generated"))?;
+    std::os::unix::fs::symlink(dir.path(), root.join("generated/external"))?;
+    git(&root, "init")?;
+    git(&root, "add .")?;
+    git(&root, "commit -m 'feat: add stable and experimental releases'")?;
+    let branches = git(&root, "show-ref")?;
+    let dirty_source = "pub fn stable() {}\n#[cfg(feature = \"unstable\")]\npub fn experimental() {}\n";
+    write(&root, "src/lib.rs", dirty_source)?;
+
+    let bin_dir = dir.path().join("bin");
+    let cargo_shim = bin_dir.join("cargo");
+    write(
+        dir.path(),
+        "bin/cargo",
+        r#"#!/bin/sh
+set -eu
+if [ "$1" != publish ]; then exec "$REAL_CARGO" "$@"; fi
+test "$2 $3" = '--registry rehearsal'
+test "$PWD" != "$ORIGINAL"
+while [ "$1" != --manifest-path ]; do
+    test "$1" != --dry-run
+    shift
+done
+cmp "${2%/*}/src/lib.rs" "$ORIGINAL/src/lib.rs"
+sed -n 's/^version = "\(.*\)"/\1/p' "$2" >> "$UPLOADS"
+"#,
+    )?;
+    fs::set_permissions(cargo_shim, fs::Permissions::from_mode(0o755))?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(std::iter::once(bin_dir).chain(std::env::split_paths(&path)))?;
+    let uploads = dir.path().join("uploads");
+    let run = |api_is_local| -> gix_testtools::Result<std::process::Output> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let index = format!("sparse+http://{address}/index/");
+        write(
+            &root,
+            ".cargo/config.toml",
+            &format!("[registries.rehearsal]\nindex = {index:?}\n"),
+        )?;
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, "GET /index/config.json HTTP/1.1\r\n");
+            while !line.is_empty() && line != "\r\n" {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+            }
+            let api = if api_is_local {
+                format!("http://{address}")
+            } else {
+                "https://crates.io".to_owned()
+            };
+            let body = format!(r#"{{"api":{api:?}}}"#);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-smart-release"));
+        let output = gix_testtools::configure_git_environment(&mut command, &root)
+            .current_dir(&root)
+            .env("PATH", &path)
+            .env(
+                "REAL_CARGO",
+                std::env::var_os("CARGO").expect("Cargo sets CARGO for tests"),
+            )
+            .env("ORIGINAL", &root)
+            .env("UPLOADS", &uploads)
+            .env("CARGO_HOME", dir.path().join("cargo-home"))
+            .env("CARGO_NET_OFFLINE", "true")
+            .env_remove("CARGO_REGISTRIES_REHEARSAL_INDEX")
+            .args([
+                "smart-release",
+                "--dry-run-registry",
+                "rehearsal",
+                "--no-changelog",
+                "--no-bump-on-demand",
+                "--bump=patch",
+                "csr-rehearsal",
+            ])
+            .output()?;
+        server.join().expect("index request succeeded");
+        Ok(output)
+    };
+    let rejected = run(false)?;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("Invalid local registry publish API URL"));
+    assert!(!uploads.exists());
+    let accepted = run(true)?;
+    assert!(
+        accepted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    assert_eq!(fs::read_to_string(uploads)?, "1.0.1\n0.1.0\n");
+    let stdout = String::from_utf8_lossy(&accepted.stdout);
+    let config = stdout[stdout
+        .find("[registries.rehearsal]")
+        .expect("rehearsal prints consumer configuration")..]
+        .parse::<toml_edit::DocumentMut>()?;
+    let patches = &config["patch"]["crates-io"];
+    for version in ["1.0.1", "0.1.0"] {
+        let patch = &patches[&format!("csr-rehearsal-{version}")];
+        assert_eq!(patch["registry"].as_str(), Some("rehearsal"));
+        assert_eq!(patch["version"].as_str(), Some(format!("={version}").as_str()));
+    }
+    assert_eq!(fs::read_to_string(root.join("Cargo.toml"))?, manifest);
+    assert_eq!(fs::read_to_string(root.join("src/lib.rs"))?, dirty_source);
+    assert_eq!(git(&root, "show-ref")?, branches);
+    assert!(!root.join("Cargo.lock").exists());
+    assert!(!root.join("target").exists());
+    Ok(())
+}

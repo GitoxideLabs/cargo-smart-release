@@ -1,4 +1,7 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use anyhow::bail;
 
@@ -20,11 +23,13 @@ mod cargo;
 mod git;
 mod github;
 mod manifest;
+mod rehearsal;
 pub(crate) mod unstable;
 
 pub(crate) struct Context {
     base: crate::Context,
     changelog_links: Linkables,
+    directory: PathBuf,
 }
 
 impl Context {
@@ -33,17 +38,33 @@ impl Context {
         bump: BumpSpec,
         bump_dependencies: BumpSpec,
         changelog: bool,
-        changelog_links: bool,
+        options: &Options,
+        directory: &Path,
     ) -> anyhow::Result<Self> {
-        let base = crate::Context::new(crate_names, changelog, bump, bump_dependencies)?;
-        let changelog_links = if changelog_links {
-            crate::git::remote_url(&base.repo)?.map_or(Linkables::AsText, |url| Linkables::AsLinks {
-                repository_url: url.into(),
+        let mut base = crate::Context::new_in(crate_names, changelog, bump, bump_dependencies, directory)?;
+        let original_repo = if options.dry_run_registry.is_some() {
+            base.rehearsal_target_dir = Some(base.root.join("target"));
+            options
+                .changelog_links
+                .then(|| -> anyhow::Result<_> { Ok(gix::discover(std::env::current_dir()?)?) })
+                .transpose()?
+        } else {
+            None
+        };
+        let changelog_links = if options.changelog_links {
+            crate::git::remote_url(original_repo.as_ref().unwrap_or(&base.repo))?.map_or(Linkables::AsText, |url| {
+                Linkables::AsLinks {
+                    repository_url: url.into(),
+                }
             })
         } else {
             Linkables::AsText
         };
-        Ok(Context { base, changelog_links })
+        Ok(Context {
+            base,
+            changelog_links,
+            directory: directory.to_path_buf(),
+        })
     }
 }
 
@@ -56,9 +77,32 @@ pub fn release(
     bump_dependencies: BumpSpec,
 ) -> anyhow::Result<()> {
     if opts.dry_run_cargo_publish && !opts.dry_run {
-        bail!("The --no-dry-run-cargo-publish flag is only effective without --execute")
+        bail!("The --dry-run-cargo-publish flag is only effective without --execute")
     }
-    if opts.registry.is_none() && !opts.skip_publish {
+    let directory = std::env::current_dir()?;
+    if let Some(name) = opts.dry_run_registry.as_deref() {
+        if !opts.dry_run || opts.dry_run_cargo_publish || opts.skip_publish || opts.registry.is_some() {
+            bail!("A local registry rehearsal requires dry-run mode and its own publish destination");
+        }
+        let registry_config = rehearsal::registry_config(name)?;
+        opts.skip_push = true;
+        opts.allow_changelog_github_release = false;
+        opts.preview = false;
+        let (_checkout, directory) = rehearsal::checkout(&directory)?;
+        return release_in_checkout(opts, crates, bump, bump_dependencies, &directory, Some(registry_config));
+    }
+    release_in_checkout(opts, crates, bump, bump_dependencies, &directory, None)
+}
+
+fn release_in_checkout(
+    mut opts: Options,
+    crates: Vec<String>,
+    bump: BumpSpec,
+    bump_dependencies: BumpSpec,
+    directory: &Path,
+    registry_config: Option<toml_edit::DocumentMut>,
+) -> anyhow::Result<()> {
+    if registry_config.is_none() && opts.registry.is_none() && !opts.skip_publish {
         opts.registry = cargo::default_registry()?;
     }
     let allow_changelog = if opts.changelog && opts.skip_tag {
@@ -68,7 +112,7 @@ pub fn release(
         opts.changelog
     };
 
-    let ctx = Context::new(crates, bump, bump_dependencies, allow_changelog, opts.changelog_links)?;
+    let ctx = Context::new(crates, bump, bump_dependencies, allow_changelog, &opts, directory)?;
     if !opts.dry_run && !opts.skip_push && !opts.skip_tag && ctx.base.repo.head()?.is_detached() {
         bail!("Cannot push a release from a detached HEAD. Check out a branch or pass --no-push.");
     }
@@ -81,7 +125,7 @@ pub fn release(
         );
     }
 
-    release_depth_first(ctx, opts)?;
+    release_depth_first(ctx, opts, registry_config)?;
     Ok(())
 }
 
@@ -103,23 +147,23 @@ impl From<Options> for traverse::Options {
     }
 }
 
-fn release_depth_first(ctx: Context, opts: Options) -> anyhow::Result<()> {
-    if unstable::resume(&ctx.base, &opts)? {
+fn release_depth_first(
+    ctx: Context,
+    opts: Options,
+    registry_config: Option<toml_edit::DocumentMut>,
+) -> anyhow::Result<()> {
+    if registry_config.is_none() && unstable::resume(&ctx.base, &ctx.directory, &opts)? {
         return Ok(());
     }
     let mut checks = crate::api::Checks::new(&ctx.base, opts.allow_auto_publish_of_stable_crates, opts.skip_api_check)?;
-    let crates = {
-        traverse::dependencies_with_checks(&ctx.base, opts.clone().into(), &mut checks)
-            .and_then(|crates| {
-                traverse::assure_crates_index_is_uptodate(crates, &ctx.base, opts.clone().into(), &mut checks)
-            })
-            .and_then(|crates| {
-                present_and_validate_dependencies(&crates, &ctx, opts.verbose, opts.dry_run).map(|_| crates)
-            })?
-    };
+    let traversal = opts.clone().into();
+    let crates = traverse::dependencies_with_checks(&ctx.base, traversal, &mut checks)?;
+    let crates = traverse::assure_crates_index_is_uptodate(crates, &ctx.base, traversal, &mut checks)?;
+    report_stable_breaking_changes(&crates, &ctx.base, opts.dry_run, &checks)?;
+    present_and_validate_dependencies(&crates, &ctx, opts.verbose, opts.dry_run)?;
 
-    assure_working_tree_is_unchanged(opts.clone())?;
-    perform_release(&ctx, opts, &crates)?;
+    assure_working_tree_is_unchanged(&ctx.directory, &opts)?;
+    perform_release(&ctx, opts, &crates, registry_config)?;
 
     Ok(())
 }
@@ -131,7 +175,6 @@ fn present_and_validate_dependencies(
     dry_run: bool,
 ) -> anyhow::Result<()> {
     use dependency::Kind;
-    report_stable_breaking_changes(crates, &ctx.base, dry_run)?;
     let all_skipped: Vec<_> = crates
         .iter()
         .filter_map(|dep| match &dep.mode {
@@ -394,6 +437,7 @@ fn report_stable_breaking_changes(
     crates: &[Dependency<'_>],
     ctx: &crate::Context,
     dry_run: bool,
+    checks: &crate::api::Checks<'_>,
 ) -> anyhow::Result<()> {
     let mut entries = Vec::new();
     for dep in crates.iter().filter(|dep| dep.package.version.major >= 1) {
@@ -430,7 +474,7 @@ fn report_stable_breaking_changes(
             }
         }
         let bump_spec = version::select_publishee_bump_spec(&dep.package.name, ctx);
-        if matches!(bump_spec, BumpSpec::Auto) {
+        if matches!(bump_spec, BumpSpec::Auto) && !checks.checks_stable_api(dep.package) {
             if let Some(history) = &ctx.history {
                 for segment in crate::git::history::crate_ref_segments(
                     dep.package,
@@ -497,9 +541,9 @@ fn skipped_dependency_notice(has_denied_stable_crate: bool) -> (log::Level, &'st
     }
 }
 
-fn assure_working_tree_is_unchanged(options: Options) -> anyhow::Result<()> {
+fn assure_working_tree_is_unchanged(directory: &Path, options: &Options) -> anyhow::Result<()> {
     if !options.allow_dirty {
-        if let Err(err) = crate::git::assure_clean_working_tree() {
+        if let Err(err) = crate::git::assure_clean_working_tree(directory) {
             if options.dry_run {
                 log::warn!("The working tree has changes which will prevent a release with --execute unless --allow-dirty is also specified. The latter isn't recommended.")
             } else {
@@ -510,7 +554,12 @@ fn assure_working_tree_is_unchanged(options: Options) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn perform_release(ctx: &Context, options: Options, crates: &[Dependency<'_>]) -> anyhow::Result<()> {
+fn perform_release(
+    ctx: &Context,
+    options: Options,
+    crates: &[Dependency<'_>],
+    mut registry_config: Option<toml_edit::DocumentMut>,
+) -> anyhow::Result<()> {
     let unstable = if options.skip_publish {
         unstable::Plan::default()
     } else {
@@ -581,7 +630,11 @@ fn perform_release(ctx: &Context, options: Options, crates: &[Dependency<'_>]) -
             })
         })
         .collect::<Vec<_>>();
-    let companion_commit = unstable::prepare_source(&prepared, commit_id, &ctx.base, &options)?;
+    let companion_commit = if registry_config.is_some() {
+        None
+    } else {
+        unstable::prepare_source(&prepared, commit_id, &ctx.base, &options)?
+    };
     let companion_checkout = companion_commit
         .map(|commit| {
             let path = staging.path().join("companion-source");
@@ -589,7 +642,11 @@ fn perform_release(ctx: &Context, options: Options, crates: &[Dependency<'_>]) -
             Ok::<_, anyhow::Error>(path)
         })
         .transpose()?;
-    let dry_run_config = if options.dry_run_cargo_publish {
+    let publish_config = if let Some(config) = &registry_config {
+        let path = staging.path().join("registry.toml");
+        std::fs::write(&path, config.to_string())?;
+        Some(path)
+    } else if options.dry_run_cargo_publish {
         cargo::dry_run_patches(
             staging.path(),
             staged.iter().flat_map(|(package, _, paths)| {
@@ -632,17 +689,41 @@ fn perform_release(ctx: &Context, options: Options, crates: &[Dependency<'_>]) -
                 .filter(|_| experimental)
                 .map(|root| unstable::source_manifest(&ctx.base, publishee).map(|manifest| root.join(manifest)))
                 .transpose()?;
+            if registry_config.is_some() {
+                log::info!("Publishing rehearsal package '{} v{version}'", publishee.name);
+            }
             if let Err(err) = cargo::publish_crate(
                 publishee,
                 checkout_manifest.as_deref().unwrap_or(manifest),
-                paths.is_some(),
+                &ctx.directory,
                 experimental,
                 paths.is_none() && prevent_default_members,
-                dry_run_config.as_deref(),
+                publish_config.as_deref(),
                 options.clone(),
             ) {
-                publish_err = Some(err);
+                publish_err = Some(if registry_config.is_some() {
+                    err.context(format!(
+                        "Rehearsal upload of '{} v{version}' failed. Any previous uploads remain in the local registry",
+                        publishee.name
+                    ))
+                } else {
+                    err
+                });
                 break 'publish;
+            }
+            if let Some(config) = &mut registry_config {
+                // Published crates.io dependencies can reach a rehearsal crate through their own dependency graph.
+                rehearsal::patch_dependency(
+                    config,
+                    options.dry_run_registry.as_deref().expect("rehearsal registry"),
+                    publishee.name.as_str(),
+                    version,
+                );
+                std::fs::write(
+                    publish_config.as_deref().expect("rehearsal config path"),
+                    config.to_string(),
+                )?;
+                continue;
             }
             previous = Some((*publishee, version));
             if experimental {
@@ -666,6 +747,14 @@ fn perform_release(ctx: &Context, options: Options, crates: &[Dependency<'_>]) -
                 }
             }
         }
+    }
+    if let Some(config) = registry_config {
+        if let Some(err) = publish_err {
+            return Err(err);
+        }
+        eprintln!("Merge the printed Cargo configuration into the consumer's .cargo/config.toml to use the rehearsal packages.");
+        println!("{config}");
+        return Ok(());
     }
     for companion in companions {
         match unstable::create_tag(&companion, companion_commit, &ctx.base, options.clone()) {
@@ -771,6 +860,7 @@ mod tests {
             ignore_instability: false,
             skip_publish,
             dry_run_cargo_publish: false,
+            dry_run_registry: None,
             conservative_pre_release_version_handling: true,
             no_verify: false,
             skip_tag: false,
