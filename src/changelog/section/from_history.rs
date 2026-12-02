@@ -92,7 +92,7 @@ impl Section {
                     let first_commit_time = time_to_zoned_time(last.commit_time).expect("valid time");
                     let span = date_time
                         .since(
-                            jiff::ZonedDifference::new(&first_commit_time)
+                            jiff::ZonedDateTimeDifference::new(&first_commit_time)
                                 .smallest(jiff::Unit::Day)
                                 .largest(jiff::Unit::Day),
                         )
@@ -168,7 +168,7 @@ impl Section {
     }
 }
 
-fn segment_head_time(segment: &commit::history::Segment<'_>, repo: &gix::Repository) -> jiff::Zoned {
+fn segment_head_time(segment: &commit::history::Segment<'_>, repo: &gix::Repository) -> jiff::ZonedDateTime {
     let time = segment
         .head
         .peeled
@@ -184,7 +184,7 @@ fn segment_head_time(segment: &commit::history::Segment<'_>, repo: &gix::Reposit
     time_to_zoned_time(time).expect("always valid time (in range)")
 }
 
-fn days_between_releases(current: &jiff::Zoned, previous: &jiff::Zoned) -> Option<i32> {
+fn days_between_releases(current: &jiff::ZonedDateTime, previous: &jiff::ZonedDateTime) -> Option<i32> {
     let span = current.date().since(previous.date()).ok()?;
     Some(span.get_days())
 }

@@ -20,7 +20,7 @@ fn sections() {
                 removed_messages: vec![],
                 date: Some(
                     jiff::civil::date(2021, 9, 14)
-                        .to_zoned(jiff::tz::TimeZone::UTC)
+                        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
                         .unwrap(),
                 ),
                 name: changelog::Version::Semantic("1.0.0".parse().unwrap()),
@@ -119,7 +119,7 @@ fn sections() {
                     version_prefix: "".into(),
                     date: Some(
                         jiff::civil::date(2021, 9, 15)
-                            .to_zoned(jiff::tz::TimeZone::UTC)
+                            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
                             .unwrap(),
                     ),
                     name: changelog::Version::Semantic("1.0.0".parse().unwrap()),
@@ -212,7 +212,7 @@ fn segments() {
                 removed_messages: vec![],
                 date: Some(
                     jiff::civil::date(2021, 9, 15)
-                        .to_zoned(jiff::tz::TimeZone::UTC)
+                        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
                         .unwrap(),
                 ),
                 name: changelog::Version::Semantic("1.0.0".parse().unwrap()),
@@ -291,7 +291,7 @@ fn segments() {
                 removed_messages: vec![],
                 date: Some(
                     jiff::civil::date(2021, 9, 15)
-                        .to_zoned(jiff::tz::TimeZone::UTC)
+                        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
                         .unwrap(),
                 ),
                 name: changelog::Version::Semantic("1.0.0".parse().unwrap()),
@@ -377,7 +377,7 @@ fn segments() {
                     removed_messages: vec![],
                     date: Some(
                         jiff::civil::date(2021, 9, 15)
-                            .to_zoned(jiff::tz::TimeZone::UTC)
+                            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
                             .unwrap(),
                     ),
                     name: changelog::Version::Semantic("1.0.0".parse().unwrap()),
@@ -407,9 +407,9 @@ fn segments() {
     )
 }
 
-fn date_m_d(month: i8, day: i8) -> jiff::Zoned {
+fn date_m_d(month: i8, day: i8) -> jiff::ZonedDateTime {
     jiff::civil::date(2021, month, day)
-        .to_zoned(jiff::tz::TimeZone::UTC)
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
         .unwrap()
 }
 

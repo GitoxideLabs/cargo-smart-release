@@ -27,7 +27,7 @@ pub enum Section {
     /// A segment describing a particular release
     Release {
         name: Version,
-        date: Option<jiff::Zoned>,
+        date: Option<jiff::ZonedDateTime>,
         /// the amount of # in front of the heading denoting the release name
         heading_level: usize,
         /// What came right before the version

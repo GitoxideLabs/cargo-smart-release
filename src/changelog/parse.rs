@@ -502,7 +502,7 @@ struct Headline {
     level: usize,
     version_prefix: String,
     version: Option<semver::Version>,
-    date: Option<jiff::Zoned>,
+    date: Option<jiff::ZonedDateTime>,
 }
 
 impl<'a> TryFrom<&'a str> for Headline {
@@ -541,7 +541,7 @@ fn headline<'a, E: ParserError<&'a str> + FromExternalError<&'a str, ()>>(i: &mu
                         |(year, _, month, _, day)| {
                             jiff::civil::Date::new(year as i16, month as i8, day as i8)
                                 .map_err(|_| ())
-                                .and_then(|d| d.to_zoned(jiff::tz::TimeZone::UTC).map_err(|_| ()))
+                                .and_then(|d| d.to_zoned_datetime(jiff::tz::TimeZone::UTC).map_err(|_| ()))
                         },
                     ),
                     ")",
