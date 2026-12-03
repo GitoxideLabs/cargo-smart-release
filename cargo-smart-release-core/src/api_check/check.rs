@@ -2,6 +2,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    hash::{DefaultHasher, Hash, Hasher},
     io::{self, Write},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -111,10 +112,18 @@ pub fn release(request: &ReleaseRequest, baseline_override: Option<&Path>) -> Re
     if parallel && !unstable.iter().any(|feature| feature == "unstable") {
         unstable.push("unstable".into());
     }
-    let baseline_dir = tempfile::tempdir()?;
-    let baseline_root = match baseline_override.as_deref() {
-        Some(path) => path.to_path_buf(),
-        None => archive_baseline(root, &request.baseline_revision, baseline_dir.path())?,
+    let output = tempfile::tempdir()?;
+    let archive;
+    let (baseline_root, baseline_build_dir) = match baseline_override.as_deref() {
+        Some(path) => (path, None),
+        None => {
+            archive = ArchivedBaseline::new(
+                root,
+                &request.baseline_revision,
+                Path::new(required_str(&metadata, "build_directory")?),
+            )?;
+            (archive.root.as_path(), Some(&archive.build_dir))
+        }
     };
     let baseline_manifest = baseline_root.join(manifest.strip_prefix(root)?);
     let baseline_metadata = cargo_metadata(&baseline_manifest, &[])?;
@@ -148,15 +157,15 @@ pub fn release(request: &ReleaseRequest, baseline_override: Option<&Path>) -> Re
         };
         tracing::info!("Checking {package}, features: {current_features:?}");
         let current_metadata = cargo_metadata(&manifest, &current_features)?;
-        let current_json = baseline_dir.path().join(format!("current-{profile_index}.json"));
-        let baseline_json = baseline_dir.path().join(format!("baseline-{profile_index}.json"));
+        let current_json = output.path().join(format!("current-{profile_index}.json"));
+        let baseline_json = output.path().join(format!("baseline-{profile_index}.json"));
         let document = rustdoc_document(&manifest, &current_features, &current_metadata, package, &current_json)?;
         let current_graph = boundary_graph(
             &document,
             package_metadata,
             &current_metadata,
             &current_features,
-            baseline_dir.path(),
+            output.path(),
             request.experimental,
         )?;
         incompatible.record(profile, current_graph.reasons);
@@ -194,7 +203,10 @@ pub fn release(request: &ReleaseRequest, baseline_override: Option<&Path>) -> Re
         } else {
             current_features.clone()
         };
-        let baseline_metadata = cargo_metadata(&baseline_manifest, &baseline_features)?;
+        let mut baseline_metadata = cargo_metadata(&baseline_manifest, &baseline_features)?;
+        if let Some(build_dir) = baseline_build_dir {
+            baseline_metadata["build_directory"] = serde_json::to_value(build_dir)?;
+        }
         let before = rustdoc_document(
             &baseline_manifest,
             &baseline_features,
@@ -207,7 +219,7 @@ pub fn release(request: &ReleaseRequest, baseline_override: Option<&Path>) -> Re
             baseline_package,
             &baseline_metadata,
             &baseline_features,
-            baseline_dir.path(),
+            output.path(),
             request.experimental,
         )?;
         let mut exposed = baseline_graph.dependencies.clone();
@@ -441,7 +453,7 @@ fn boundary_graph(
     // Only this temporary copied lock may change to incorporate the isolated consumer.
     let mut resolved = serde_json::to_value(cargo_metadata::MetadataCommand::new().manifest_path(&manifest).exec()?)?;
     resolved["workspace_members"] = metadata["workspace_members"].clone();
-    resolved["target_directory"] = metadata["target_directory"].clone();
+    resolved["build_directory"] = metadata["build_directory"].clone();
     api_graph(
         document,
         &package["metadata"]["api-check"],
@@ -699,30 +711,25 @@ fn rustdoc_document(
         .lines()
         .find_map(|line| line.strip_prefix("host: "))
         .context("rustc -vV has no host target")?;
-    let target = Path::new(required_str(metadata, "target_directory")?);
-    fs::create_dir_all(target)?;
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(target.join(".cargo-api-check-rustdoc.lock"))?;
-    // Cargo's build lock ends before we copy the JSON, so serialize that entire operation.
-    lock.lock()?;
-    let path = target.join(host).join("doc").join(format!(
+    let build_dir = Path::new(required_str(metadata, "build_directory")?);
+    fs::create_dir_all(build_dir)?;
+    let target = tempfile::tempdir_in(build_dir)?;
+    let config = target.path().join("config.toml");
+    // Cargo resolves the relative build-dir two levels up, without interpreting braces in the path.
+    fs::write(&config, "[build]\nbuild-dir = '.'\n")?;
+    let path = target.path().join(host).join("doc").join(format!(
         "{}.json",
         library_name(find_package(metadata, package, manifest)?)?
     ));
-    // Discard only this generated JSON, so a failed or redirected rustdoc invocation cannot reuse a stale API.
-    match fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
     let mut rustdoc = Command::new("cargo");
     rustdoc
         .env("RUSTC_BOOTSTRAP", "1")
         .args(["rustdoc", "--locked", "--lib", "--manifest-path"])
         .arg(manifest)
+        .arg("--config")
+        .arg(config)
+        .arg("--target-dir")
+        .arg(target.path())
         .args(["--target", host])
         .args(features)
         .args([
@@ -931,6 +938,56 @@ fn planned_dependency_crate<'a>(metadata: &'a Value, name: &str) -> Result<Optio
         [] => Ok(None),
         [library] => Ok(Some(required_str(library, "name")?)),
         _ => Err(anyhow!("planned dependency {name} has multiple library targets")),
+    }
+}
+
+struct ArchivedBaseline {
+    root: PathBuf,
+    build_dir: PathBuf,
+    // Keep the lock held until after the extracted source has been removed.
+    _source: tempfile::TempDir,
+    _lock: fs::File,
+}
+
+impl ArchivedBaseline {
+    fn new(root: &Path, revision: &str, build_dir: &Path) -> Result<Self> {
+        let revision = super::resolve_revision(root, revision)?;
+        let temp_root = std::env::temp_dir().canonicalize()?;
+        let mut hasher = DefaultHasher::new();
+        (root, build_dir, &revision, &temp_root).hash(&mut hasher);
+        let key = format!("{:016x}", hasher.finish());
+        let cache = build_dir.join("cargo-api-check").join(&revision).join(&key);
+        fs::create_dir_all(&cache)?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(cache.join("lock"))?;
+        lock.lock()?;
+        // Reuse the source path for Cargo fingerprints while keeping the archive outside the worktree.
+        let source = tempfile::Builder::new()
+            .prefix(&format!("cargo-api-check-{key}"))
+            .rand_bytes(0)
+            .tempdir_in(&temp_root);
+        let (source, build_dir) = match source {
+            Ok(source) => (source, cache.join("build")),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                // An interrupted run may have left this path behind. Give the new archive a fresh cache.
+                let source = tempfile::tempdir_in(temp_root)?;
+                let build_dir = source.path().join("build");
+                (source, build_dir)
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let checkout = source.path().join("source");
+        fs::create_dir(&checkout)?;
+        let root = archive_baseline(root, &revision, &checkout)?;
+        Ok(Self {
+            root,
+            build_dir,
+            _source: source,
+            _lock: lock,
+        })
     }
 }
 
