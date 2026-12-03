@@ -182,11 +182,12 @@ fn a_moved_manifest_cannot_silently_discard_a_release_baseline() -> Result {
 #[ignore = "requires Rust 1.99 and cargo-semver-checks 0.51+"]
 fn archived_baseline_reuses_the_worktree_build_cache() -> Result {
     let dir = tempfile::tempdir()?;
-    let root = dir.path().join("worktree");
-    let dependency = dir.path().join("dependency");
+    let root = dir.path().join("worktree-{draft}");
+    let workspace = root.join("workspace");
+    let dependency = root.join("dependency");
     let scratch = dir.path().join("scratch");
     let builds = dir.path().join("builds");
-    fs::create_dir_all(root.join("src"))?;
+    fs::create_dir_all(workspace.join("src"))?;
     fs::create_dir_all(dependency.join("src"))?;
     fs::create_dir(&scratch)?;
     fs::write(
@@ -207,25 +208,42 @@ fn main() {
 "#,
     )?;
     fs::write(
-        root.join("Cargo.toml"),
+        workspace.join("Cargo.toml"),
         format!(
-            "{}\n[dependencies]\ndependency = {{ path = {} }}\n",
-            manifest(true),
-            serde_json::to_string(&dependency)?,
+            "{}\n[dependencies]\ndependency = {{ path = '../dependency' }}\n",
+            manifest(true)
         ),
     )?;
     fs::write(
-        root.join("src/lib.rs"),
-        "pub fn item() -> dependency::Item { dependency::Item }\n",
+        workspace.join("src/lib.rs"),
+        "#[cfg(baseline)] pub fn removed() {}\npub fn stable() { let _ = dependency::Item; }\n",
+    )?;
+    let build_script = workspace.join("build.rs");
+    fs::write(
+        &build_script,
+        r#"fn main() {
+            let git = std::process::Command::new("git").args(["rev-parse", "--is-inside-work-tree"]).output().unwrap();
+            assert!(!git.status.success(), "the baseline source is isolated from the worktree");
+            println!("cargo:rerun-if-changed=build.rs");
+            println!("cargo:rustc-check-cfg=cfg(baseline)");
+            println!("cargo:rustc-cfg=baseline");
+        }"#,
     )?;
     git(&root, "init -q")?;
     git(&root, "add .")?;
     git(&root, "commit -qm baseline")?;
+    fs::write(
+        build_script,
+        r#"fn main() {
+            println!("cargo:rerun-if-changed=build.rs");
+            println!("cargo:rustc-check-cfg=cfg(baseline)");
+        }"#,
+    )?;
     for _ in 0..2 {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-api-check"));
         gix_testtools::configure_git_environment(&mut command, &root);
         let output = command
-            .current_dir(&root)
+            .current_dir(&workspace)
             .env_remove("CARGO_TARGET_DIR")
             .env_remove("CARGO_BUILD_TARGET_DIR")
             .env_remove("CARGO_BUILD_BUILD_DIR")
@@ -234,9 +252,14 @@ fn main() {
             .env("API_CHECK_BUILD_LOG", &builds)
             .args(["api-check", "local-api", "--baseline", "HEAD"])
             .output()?;
-        assert_exit(&output, 0);
+        assert_exit(&output, 10);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("function local_api::removed"), "{stdout}");
     }
-    assert_eq!(fs::read_to_string(builds)?, "built dependency\n");
+    assert_eq!(fs::read_to_string(builds)?, "built dependency\nbuilt dependency\n");
+    let revision = git(&root, "rev-parse HEAD")?;
+    let cache = workspace.join("target/cargo-api-check").join(revision.trim());
+    assert!(cache.is_dir());
     for entry in scratch.read_dir()? {
         let entry = entry?;
         // The macOS linker can leave its own cache in TMPDIR.
