@@ -122,8 +122,8 @@ pub fn release(request: &ReleaseRequest, baseline_override: Option<&Path>) -> Re
     let mut incompatible = Incompatible {
         package: package.to_owned(),
         manifest_path: manifest.clone(),
-        baseline: Some(match baseline_override {
-            Some(path) => Baseline::Checkout(path),
+        baseline: Some(match &baseline_override {
+            Some(path) => Baseline::Checkout(path.clone()),
             None => Baseline::Revision(request.baseline_revision.clone()),
         }),
         issues: Vec::new(),
@@ -194,7 +194,10 @@ pub fn release(request: &ReleaseRequest, baseline_override: Option<&Path>) -> Re
         } else {
             current_features.clone()
         };
-        let baseline_metadata = cargo_metadata(&baseline_manifest, &baseline_features)?;
+        let mut baseline_metadata = cargo_metadata(&baseline_manifest, &baseline_features)?;
+        if baseline_override.is_none() {
+            baseline_metadata["build_directory"] = current_metadata["build_directory"].clone();
+        }
         let before = rustdoc_document(
             &baseline_manifest,
             &baseline_features,
@@ -441,7 +444,7 @@ fn boundary_graph(
     // Only this temporary copied lock may change to incorporate the isolated consumer.
     let mut resolved = serde_json::to_value(cargo_metadata::MetadataCommand::new().manifest_path(&manifest).exec()?)?;
     resolved["workspace_members"] = metadata["workspace_members"].clone();
-    resolved["target_directory"] = metadata["target_directory"].clone();
+    resolved["build_directory"] = metadata["build_directory"].clone();
     api_graph(
         document,
         &package["metadata"]["api-check"],
@@ -699,30 +702,20 @@ fn rustdoc_document(
         .lines()
         .find_map(|line| line.strip_prefix("host: "))
         .context("rustc -vV has no host target")?;
-    let target = Path::new(required_str(metadata, "target_directory")?);
-    fs::create_dir_all(target)?;
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(target.join(".cargo-api-check-rustdoc.lock"))?;
-    // Cargo's build lock ends before we copy the JSON, so serialize that entire operation.
-    lock.lock()?;
-    let path = target.join(host).join("doc").join(format!(
+    // Give each rustdoc invocation its own output so profiles and revisions cannot overwrite each other's JSON.
+    let target = tempfile::tempdir()?;
+    let path = target.path().join(host).join("doc").join(format!(
         "{}.json",
         library_name(find_package(metadata, package, manifest)?)?
     ));
-    // Discard only this generated JSON, so a failed or redirected rustdoc invocation cannot reuse a stale API.
-    match fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err.into()),
-    }
     let mut rustdoc = Command::new("cargo");
     rustdoc
         .env("RUSTC_BOOTSTRAP", "1")
+        .env("CARGO_BUILD_BUILD_DIR", required_str(metadata, "build_directory")?)
         .args(["rustdoc", "--locked", "--lib", "--manifest-path"])
         .arg(manifest)
+        .arg("--target-dir")
+        .arg(target.path())
         .args(["--target", host])
         .args(features)
         .args([

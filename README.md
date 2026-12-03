@@ -281,8 +281,10 @@ built-in checkers reject unknown fields and abort before release mutations.
 The built-in checker requires **Rust 1.99 (rustdoc JSON format 61)** and
 **cargo-semver-checks 0.51.0 or newer** on `PATH`. It enables rustdoc JSON using
 `RUSTC_BOOTSTRAP=1` for the rustdoc subprocess. It also needs Git for
-baseline archives. It respects `CARGO_TARGET_DIR`, builds temporary consumers, and
-may populate Cargo caches. Existing workspace lockfiles must be up to date:
+baseline archives. Current and archived baseline builds reuse the current workspace's
+Cargo build cache, which defaults to `target` and honors Cargo's build and target
+directory settings. The checker removes its temporary rustdoc output and baseline
+archives after the check. Existing workspace lockfiles must be up to date:
 checks preserve them with `--locked`, reporting a resolution error if they need
 updating. Cargo can create a lockfile when none exists yet. Baseline source files
 are read from an archive or the explicitly supplied checkout.
