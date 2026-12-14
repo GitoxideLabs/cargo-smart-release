@@ -146,6 +146,7 @@ impl Section {
                 };
                 for rhs_segment in src_segments {
                     match rhs_segment {
+                        user @ Segment::User { .. } if dest_date.is_none() && dest_segments.contains(&user) => {}
                         Segment::User { .. } => {
                             bail!("Refusing to merge user-authored changelog content into another release")
                         }

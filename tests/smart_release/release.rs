@@ -156,17 +156,26 @@ fn check_new_changelog_staging(
 }
 
 #[test]
-fn handwritten_unreleased_notes_only_replace_empty_release_placeholders() -> gix_testtools::Result {
-    for (existing_notes, generated) in [("", true), ("", false), ("Existing release notes.", true)] {
+fn release_preserves_handwritten_unreleased_notes() -> gix_testtools::Result {
+    let notice = "add `Error::source()` implementation.";
+    let draft_notes = format!("{notice}\n\n### Fixed\n\n- Handwritten release notes.");
+    for (date, existing_notes, generated, can_merge) in [
+        (" (2026-11-16)", "", true, true),
+        (" (2026-11-16)", "", false, true),
+        (" (2026-11-16)", "Existing release notes.", true, false),
+        ("", "Existing release notes.", true, false),
+        ("", draft_notes.as_str(), true, true),
+    ] {
         let dir = fixture()?;
         let root = dir.path();
         let changelog_path = root.join("release/CHANGELOG.md");
         let original = format!(
-            "# Changelog\n\n## Unreleased\n\nadd `Error::source()` implementation.\n\n## v0.8.0 (2026-11-16)\n\n{existing_notes}\n\n## 0.7.0 (2026-11-04)\n\nPreviously released notes.\n",
+            "# Changelog\n\n## Unreleased\n\n{notice}\n\n## 0.7.0 (2026-11-04)\n\nPreviously released notes.\n\n## v0.8.0{date}\n\n{existing_notes}\n",
         );
         fs::write(&changelog_path, &original)?;
-        git(root, "add release/CHANGELOG.md")?;
-        git(root, "commit -m 'prepare handwritten release notes'")?;
+        write(root, "release/src/lib.rs", "pub fn fixed() {}\n")?;
+        git(root, "add release")?;
+        git(root, "commit -m 'fix: retain generated notes'")?;
         let head = git(root, "rev-parse HEAD")?;
         let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-smart-release"));
         gix_testtools::configure_git_environment(&mut command, root)
@@ -196,16 +205,19 @@ fn handwritten_unreleased_notes_only_replace_empty_release_placeholders() -> gix
         let output = command.output()?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         let changelog = fs::read_to_string(&changelog_path)?;
-        if existing_notes.is_empty() {
+        if can_merge {
             assert!(output.status.success(), "{stderr}");
             assert!(!changelog.contains("Unreleased"), "{changelog}");
             assert_eq!(changelog.matches("## v0.8.0").count(), 1, "{changelog}");
             let (released, previous) = changelog.split_once("## 0.7.0").expect("previous release remains");
-            assert!(
-                released.contains("add `Error::source()` implementation."),
-                "{changelog}"
-            );
+            assert!(released.contains("## v0.8.0 ("), "{changelog}");
+            assert!(released.contains(notice), "{changelog}");
+            assert_eq!(changelog.matches(notice).count(), 1, "{changelog}");
+            assert_eq!(released.contains("retain generated notes"), generated, "{changelog}");
             assert_eq!(released.contains("### Commit Statistics"), generated, "{changelog}");
+            if date.is_empty() {
+                assert!(released.contains("Handwritten release notes."), "{changelog}");
+            }
             assert!(previous.contains("Previously released notes."), "{changelog}");
         } else {
             assert!(!output.status.success(), "{stderr}");

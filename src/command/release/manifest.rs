@@ -558,22 +558,22 @@ fn gather_changelog_data<'meta>(
                     }
                     *name = changelog::Version::Semantic((*new_version).to_owned());
                     *date = Some(next_commit_date.clone());
-                    let recent_section = log.sections.remove(recent_idx);
-                    match log
+                    let mut recent_section = log.sections.remove(recent_idx);
+                    if let Some(version_idx) = log
                         .sections
-                        .iter_mut()
-                        .find(|s| matches!(s, changelog::Section::Release {name: changelog::Version::Semantic(v), ..} if v == *new_version))
+                        .iter()
+                        .position(|s| matches!(s, changelog::Section::Release {name: changelog::Version::Semantic(v), ..} if v == *new_version))
                     {
-                        Some(version_section) => {
-                            version_section.merge(recent_section).with_context(|| {
-                                format!(
-                                    "Changelog generation for crate {:?} tried to merge 'Unreleased' into existing version '{}'. If these are unrelated releases, the crates.io index may be stale; retry with --update-crates-index",
-                                    publishee.name, new_version
-                                )
-                            })?;
-                        }
-                        None => log.sections.insert(recent_idx, recent_section),
+                        let mut version_section = log.sections.remove(version_idx);
+                        version_section.merge(recent_section).with_context(|| {
+                            format!(
+                                "Changelog generation for crate {:?} tried to merge 'Unreleased' into existing version '{}'. If these are unrelated releases, the crates.io index may be stale; retry with --update-crates-index",
+                                publishee.name, new_version
+                            )
+                        })?;
+                        recent_section = version_section;
                     }
+                    log.sections.insert(recent_idx, recent_section);
                 }
                 changelog::Section::Release {
                     name: changelog::Version::Semantic(recent_version),
