@@ -22,6 +22,13 @@ fn private_breaking_dependencies_stop_at_verified_boundaries() -> gix_testtools:
     assert!(stderr.contains("'csr-api-facade' from 1.2.3 to 1.2.4"), "{stderr}");
     assert!(stderr.contains("'csr-api-client' from 1.2.3 to 1.2.4"), "{stderr}");
     assert!(!stderr.contains("Stable-crate breaking-change report:"), "{stderr}");
+    let (_, footer) = stderr
+        .split_once("Stable crate version summary (release plan):")
+        .expect("stable version summary");
+    assert!(footer.contains("'csr-api-facade' 1.2.3 -> 1.2.4"), "{stderr}");
+    assert!(footer.contains("'csr-api-client' 1.2.3 -> 1.2.4"), "{stderr}");
+    assert!(!footer.contains("csr-api-leaf"), "{stderr}");
+    assert!(!footer.contains("MAJOR VERSION BUMPS"), "{stderr}");
     assert!(
         !stderr.contains("to 2.0.0"),
         "a verified private dependency must not cause a major bump: {stderr}"
@@ -1414,6 +1421,13 @@ csr-api-facade = { path = "../facade", version = "1.2.3", features = ["unstable-
         stderr.contains("'csr-api-sibling' 1.2.3 -> 2.0.0 (manifest only): conservative safety bump due to breaking dependency 'csr-api-leaf'"),
         "{stderr}"
     );
+    let (_, major) = stderr
+        .split_once("MAJOR VERSION BUMPS FOR STABLE CRATES:")
+        .expect("separate stable major bump warning");
+    assert!(
+        major.contains("'csr-api-sibling' 1.2.3 -> 2.0.0 (manifest only)"),
+        "{stderr}"
+    );
     Ok(())
 }
 
@@ -1438,6 +1452,11 @@ fn stable_minor_dependencies_do_not_force_major_releases() -> gix_testtools::Res
     assert!(stderr.contains("'csr-api-leaf' from 1.2.3 to 1.3.0"), "{stderr}");
     assert!(stderr.contains("'csr-api-client' from 1.2.3 to 1.2.4"), "{stderr}");
     assert!(!stderr.contains("Stable-crate breaking-change report:"), "{stderr}");
+    let (_, footer) = stderr
+        .split_once("Stable crate version summary (release plan):")
+        .expect("stable version summary");
+    assert!(footer.contains("'csr-api-leaf' 1.2.3 -> 1.3.0"), "{stderr}");
+    assert!(!footer.contains("MAJOR VERSION BUMPS"), "{stderr}");
     assert!(
         !stderr.contains("to 2.0.0"),
         "stable minor features remain compatible: {stderr}"

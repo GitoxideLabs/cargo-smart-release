@@ -159,13 +159,13 @@ fn release_depth_first(
     let traversal = opts.clone().into();
     let crates = traverse::dependencies_with_checks(&ctx.base, traversal, &mut checks)?;
     let crates = traverse::assure_crates_index_is_uptodate(crates, &ctx.base, traversal, &mut checks)?;
-    report_stable_breaking_changes(&crates, &ctx.base, opts.dry_run, &checks)?;
+    let stable_versions = stable_version_summary(&crates, &ctx.base, opts.dry_run, &checks)?;
     present_and_validate_dependencies(&crates, &ctx, opts.verbose, opts.dry_run)?;
 
     assure_working_tree_is_unchanged(&ctx.directory, &opts)?;
-    perform_release(&ctx, opts, &crates, registry_config)?;
-
-    Ok(())
+    let result = perform_release(&ctx, opts, &crates, registry_config);
+    stable_versions.report();
+    result
 }
 
 fn present_and_validate_dependencies(
@@ -433,20 +433,44 @@ fn present_and_validate_dependencies(
     }
 }
 
-fn report_stable_breaking_changes(
+#[derive(Default)]
+struct StableVersionSummary {
+    versions: Vec<String>,
+    major_bumps: Vec<String>,
+}
+
+impl StableVersionSummary {
+    fn report(&self) {
+        if !self.versions.is_empty() {
+            log::info!(
+                "Stable crate version summary (release plan):\n{}",
+                self.versions.join("\n")
+            );
+        }
+        if !self.major_bumps.is_empty() {
+            log::warn!(
+                "MAJOR VERSION BUMPS FOR STABLE CRATES:\n{}",
+                self.major_bumps.join("\n")
+            );
+        }
+    }
+}
+
+fn stable_version_summary(
     crates: &[Dependency<'_>],
     ctx: &crate::Context,
     dry_run: bool,
     checks: &crate::api::Checks<'_>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<StableVersionSummary> {
+    let mut summary = StableVersionSummary::default();
     let mut entries = Vec::new();
     for dep in crates.iter().filter(|dep| dep.package.version.major >= 1) {
-        let (adjustment, action) = match &dep.mode {
-            dependency::Mode::ToBePublished { adjustment } => (adjustment, "publish"),
+        let (adjustment, manifest_only) = match &dep.mode {
+            dependency::Mode::ToBePublished { adjustment } => (adjustment, false),
             dependency::Mode::NotForPublishing {
                 adjustment: Some(ManifestAdjustment::Version(adjustment)),
                 ..
-            } => (adjustment, "manifest only"),
+            } => (adjustment, true),
             _ => continue,
         };
         let bump = adjustment.bump();
@@ -455,9 +479,17 @@ fn report_stable_breaking_changes(
             .as_ref()
             .filter(|version| version.major >= 1)
             .unwrap_or(&bump.package_version);
+        let entry = format!("  '{}' {baseline} -> {}", dep.package.name, bump.next_release);
+        let summary_entry = if manifest_only {
+            format!("{entry} (manifest only)")
+        } else {
+            entry.clone()
+        };
+        summary.versions.push(summary_entry.clone());
         if !version::rhs_is_breaking_bump_for_lhs(baseline, &bump.next_release) {
             continue;
         }
+        summary.major_bumps.push(summary_entry);
 
         let mut reasons = Vec::new();
         if let VersionAdjustment::Breakage {
@@ -509,14 +541,8 @@ fn report_stable_breaking_changes(
                 bump.package_version
             ));
         }
-        entries.push(format!(
-            "  '{}' {} -> {} ({}): {}",
-            dep.package.name,
-            baseline,
-            bump.next_release,
-            action,
-            reasons.join("; ")
-        ));
+        let action = if manifest_only { "manifest only" } else { "publish" };
+        entries.push(format!("{entry} ({action}): {}", reasons.join("; ")));
     }
     if !entries.is_empty() {
         log::warn!(
@@ -527,7 +553,7 @@ fn report_stable_breaking_changes(
             entries.join("\n")
         );
     }
-    Ok(())
+    Ok(summary)
 }
 
 fn skipped_dependency_notice(has_denied_stable_crate: bool) -> (log::Level, &'static str) {
