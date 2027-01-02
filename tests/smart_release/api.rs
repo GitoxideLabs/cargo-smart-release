@@ -134,6 +134,68 @@ esac
 }
 
 #[test]
+fn unchanged_parallel_crates_check_the_stable_dependency_series() -> gix_testtools::Result {
+    let dir = fixture(Some(0), "")?;
+    let root = dir.path();
+    let leaf = root.join("leaf/Cargo.toml");
+    fs::write(
+        &leaf,
+        format!(
+            "{}\n[features]\nunstable = []\n",
+            fs::read_to_string(&leaf)?.replace("0.2.0", "1.0.0")
+        ),
+    )?;
+    let facade = root.join("facade/Cargo.toml");
+    fs::write(
+        &facade,
+        fs::read_to_string(&facade)?
+            .replace("0.2.0", "1.0.0")
+            .replace("unstable-api", "unstable")
+            .replace("unstable = []", "unstable = [\"csr-api-leaf/unstable\"]"),
+    )?;
+    git(root, "commit -am 'release the stable leaf and facade'")?;
+    git(root, "tag csr-api-leaf-v1.0.0")?;
+    git(root, "tag -f csr-api-facade-v1.2.3")?;
+
+    let (index_path, _) = crates_index::local_path_and_canonical_url_with_hash_kind(
+        crates_index::sparse::URL,
+        Some(&root.join("cargo-home")),
+        &crates_index::HashKind::Stable,
+    )?;
+    let cache = index_path.join(".cache/cs/r-/csr-api-leaf");
+    fs::create_dir_all(cache.parent().expect("the sparse cache entry has a parent"))?;
+    fs::write(
+        cache,
+        concat!(
+            "\x03\x02\0\0\0etag: \"test\"\0",
+            "1.0.0\0",
+            r#"{"name":"csr-api-leaf","vers":"1.0.0","deps":[],"cksum":"0000000000000000000000000000000000000000000000000000000000000000","features":{},"yanked":false}"#,
+            "\0",
+            "0.1.0\0",
+            r#"{"name":"csr-api-leaf","vers":"0.1.0","deps":[],"cksum":"0000000000000000000000000000000000000000000000000000000000000000","features":{"_cargo-smart-release-unstable-for-1.0.0":[]},"yanked":false}"#,
+            "\0"
+        ),
+    )?;
+
+    let output = release(root, &[])?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let request: serde_json::Value = serde_json::from_str(&fs::read_to_string(root.join("request.json"))?)?;
+    let leaf = request["dependencies"]
+        .as_array()
+        .expect("the request lists dependencies")
+        .iter()
+        .find(|dep| dep["name"] == "csr-api-leaf")
+        .expect("the leaf is a workspace dependency");
+    assert_eq!(
+        leaf["next_version"], "1.0.0",
+        "experimental feature forwarding must not switch a stable API check to the companion"
+    );
+    assert_eq!(leaf["breaking"], false, "the stable requirement remains compatible");
+    Ok(())
+}
+
+#[test]
 fn experimental_compatibility_controls_patch_and_minor_releases() -> gix_testtools::Result {
     for (experimental_result, expected) in [(0, "1.2.4"), (10, "1.3.0")] {
         let dir = fixture(Some(0), "")?;

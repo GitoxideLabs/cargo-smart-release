@@ -459,7 +459,8 @@ impl<'a> Plan<'a> {
         ctx: &Context,
         experimental: bool,
     ) -> anyhow::Result<Vec<(&'p cargo_metadata::Dependency, Option<Version>)>> {
-        let excluded = if !experimental && self.companion(package).is_some() {
+        // Stable checks use the stable feature set even if no new companion is planned.
+        let excluded = if !experimental && self.packages.contains_key(package.name.as_str()) {
             excluded_features(package)
         } else {
             BTreeSet::new()
