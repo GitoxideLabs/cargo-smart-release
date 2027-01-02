@@ -671,7 +671,10 @@ fn perform_release(
     let publish_config = if let Some(config) = &registry_config {
         let path = staging.path().join("registry.toml");
         std::fs::write(&path, config.to_string())?;
-        Some(path)
+        Some(cargo::PublishConfig {
+            path,
+            rehearsal_home: Some(rehearsal::CargoHome::new(staging.path().join("cargo-home"))?),
+        })
     } else if options.dry_run_cargo_publish {
         cargo::dry_run_patches(
             staging.path(),
@@ -683,6 +686,10 @@ fn perform_release(
                 })
             }),
         )?
+        .map(|path| cargo::PublishConfig {
+            path,
+            rehearsal_home: None,
+        })
     } else {
         None
     };
@@ -724,7 +731,7 @@ fn perform_release(
                 &ctx.directory,
                 experimental,
                 paths.is_none() && prevent_default_members,
-                publish_config.as_deref(),
+                publish_config.as_ref(),
                 options.clone(),
             ) {
                 publish_err = Some(if registry_config.is_some() {
@@ -746,7 +753,7 @@ fn perform_release(
                     version,
                 );
                 std::fs::write(
-                    publish_config.as_deref().expect("rehearsal config path"),
+                    &publish_config.as_ref().expect("rehearsal config").path,
                     config.to_string(),
                 )?;
                 continue;

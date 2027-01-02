@@ -10,13 +10,18 @@ use cargo_metadata::Package;
 use super::Options;
 use crate::utils::will;
 
+pub(super) struct PublishConfig {
+    pub(super) path: PathBuf,
+    pub(super) rehearsal_home: Option<super::rehearsal::CargoHome>,
+}
+
 pub(in crate::command::release_impl) fn publish_crate(
     publishee: &Package,
     manifest_path: &Path,
     directory: &Path,
     experimental: bool,
     prevent_default_members: bool,
-    publish_config: Option<&Path>,
+    publish_config: Option<&PublishConfig>,
     Options {
         skip_publish,
         dry_run,
@@ -71,7 +76,10 @@ pub(in crate::command::release_impl) fn publish_crate(
             c.arg("--dry-run");
         }
         if let Some(config) = publish_config {
-            c.arg("--config").arg(config);
+            if let Some(home) = &config.rehearsal_home {
+                home.configure(&mut c);
+            }
+            c.arg("--config").arg(&config.path);
         }
         if dry_run_registry.is_some() {
             let target_dir = manifest_path.with_file_name("target");
@@ -143,14 +151,18 @@ pub(super) fn default_registry() -> anyhow::Result<Option<String>> {
     config_string(&["registry", "default"])
 }
 
+pub(super) fn home(cwd: &Path) -> Option<PathBuf> {
+    std::env::var_os("CARGO_HOME")
+        .filter(|path| !path.is_empty())
+        .map(|path| cwd.join(path))
+        .or_else(|| gix::path::env::home_dir().map(|home| home.join(".cargo")))
+}
+
 pub(super) fn config_string(keys: &[&str]) -> anyhow::Result<Option<String>> {
     use anyhow::Context as _;
 
     let cwd = std::env::current_dir()?;
-    let cargo_home = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| gix::path::env::home_dir().map(|home| home.join(".cargo")));
-    for dir in cwd.ancestors().map(|dir| dir.join(".cargo")).chain(cargo_home) {
+    for dir in cwd.ancestors().map(|dir| dir.join(".cargo")).chain(home(&cwd)) {
         // Cargo prefers the extensionless file when both names exist.
         for name in ["config", "config.toml"] {
             let path = dir.join(name);
