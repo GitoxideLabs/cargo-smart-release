@@ -654,11 +654,20 @@ fn stable_major_bump_requests_are_reported_before_dry_run_and_execution() -> gix
         let output = release(root, "major", &args)?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{stderr}");
-        assert!(stderr.contains("Stable-crate breaking-change report:"), "{stderr}");
+        let (before_commit, after_commit) = stderr.split_once("\"commit\" \"-am\"").expect("release commit");
         assert!(
-            stderr.contains("'release-test' 1.2.3 -> 2.0.0 (publish): requested --bump major"),
+            before_commit.contains("Stable-crate breaking-change report:")
+                && before_commit.contains("'release-test' 1.2.3 -> 2.0.0 (publish): requested --bump major"),
             "{stderr}"
         );
+        let (_, footer) = after_commit
+            .split_once("Stable crate version summary (release plan):")
+            .expect("stable version summary follows the release commit output");
+        let (stable, major) = footer
+            .split_once("MAJOR VERSION BUMPS FOR STABLE CRATES:")
+            .expect("separate stable major bump warning");
+        assert!(stable.contains("'release-test' 1.2.3 -> 2.0.0"), "{stderr}");
+        assert_eq!(major.trim_start().lines().next(), Some("'release-test' 1.2.3 -> 2.0.0"));
         if args.is_empty() {
             assert_eq!(git(root, "rev-parse HEAD")?, head);
             assert!(git(root, "diff HEAD --")?.is_empty());
@@ -703,6 +712,10 @@ fn stable_breaking_releases_are_reported_when_the_manifest_is_already_bumped() -
         stderr.contains("'release-test' 1.2.3 -> 2.0.0 (publish): manifest version 2.0.0 already differs from latest published version 1.2.3"),
         "{stderr}"
     );
+    let (_, major) = stderr
+        .split_once("MAJOR VERSION BUMPS FOR STABLE CRATES:")
+        .expect("separate stable major bump warning");
+    assert_eq!(major.trim_start().lines().next(), Some("'release-test' 1.2.3 -> 2.0.0"));
     assert!(git(root, "diff HEAD --")?.is_empty());
     Ok(())
 }
