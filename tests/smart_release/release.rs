@@ -1271,6 +1271,17 @@ fn local_registry_rehearsal_stages_the_release_and_leaves_the_checkout_untouched
     let dirty_source = "pub fn stable() {}\n#[cfg(feature = \"unstable\")]\npub fn experimental() {}\n";
     write(&root, "src/lib.rs", dirty_source)?;
 
+    let caller_cargo_home = dir.path().join("cargo-home");
+    let publish_homes = dir.path().join("publish-homes");
+    write(dir.path(), "cargo-home/config.toml", "[net]\nretry = 0\n")?;
+    write(
+        dir.path(),
+        "cargo-home/credentials.toml",
+        "[registries.rehearsal]\ntoken = \"fixture-token\"\n",
+    )?;
+    let stale_archive = "registry/cache/stale/csr-rehearsal-1.0.1.crate";
+    write(&caller_cargo_home, stale_archive, "an older rehearsal archive")?;
+
     let bin_dir = dir.path().join("bin");
     let cargo_shim = bin_dir.join("cargo");
     write(
@@ -1281,6 +1292,11 @@ set -eu
 if [ "$1" != publish ]; then exec "$REAL_CARGO" "$@"; fi
 test "$2 $3" = '--registry rehearsal'
 test "$PWD" != "$ORIGINAL"
+test "$CARGO_HOME" != "$CALLER_CARGO_HOME"
+test ! -e "$CARGO_HOME/registry/cache/stale"
+grep -F -- "$CALLER_CARGO_HOME/config.toml" "$CARGO_HOME/config.toml" >/dev/null
+cmp "$CARGO_HOME/credentials.toml" "$CALLER_CARGO_HOME/credentials.toml"
+printf '%s\n' "$CARGO_HOME" >> "$PUBLISH_HOMES"
 while [ "$1" != --manifest-path ]; do
     test "$1" != --dry-run
     shift
@@ -1335,7 +1351,9 @@ sed -n 's/^version = "\(.*\)"/\1/p' "$2" >> "$UPLOADS"
             )
             .env("ORIGINAL", &root)
             .env("UPLOADS", &uploads)
-            .env("CARGO_HOME", dir.path().join("cargo-home"))
+            .env("CARGO_HOME", &caller_cargo_home)
+            .env("CALLER_CARGO_HOME", &caller_cargo_home)
+            .env("PUBLISH_HOMES", &publish_homes)
             .env("CARGO_NET_OFFLINE", "true")
             .env_remove("CARGO_REGISTRIES_REHEARSAL_INDEX")
             .args([
@@ -1362,6 +1380,23 @@ sed -n 's/^version = "\(.*\)"/\1/p' "$2" >> "$UPLOADS"
         String::from_utf8_lossy(&accepted.stderr)
     );
     assert_eq!(fs::read_to_string(uploads)?, "1.0.1\n0.1.0\n");
+    let publish_homes = fs::read_to_string(publish_homes)?;
+    let mut publish_homes = publish_homes.lines();
+    let publish_home = publish_homes.next().expect("the stable publish records its Cargo home");
+    assert_eq!(
+        publish_homes.next(),
+        Some(publish_home),
+        "both uploads share one Cargo home"
+    );
+    assert_eq!(publish_homes.next(), None, "only two publishes run");
+    assert!(
+        !std::path::Path::new(publish_home).exists(),
+        "the temporary Cargo home is removed"
+    );
+    assert!(
+        caller_cargo_home.join(stale_archive).exists(),
+        "the caller's cache is preserved"
+    );
     let stdout = String::from_utf8_lossy(&accepted.stdout);
     let config = stdout[stdout
         .find("[registries.rehearsal]")

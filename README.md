@@ -132,9 +132,10 @@ cargo check
 
 The registry keeps successful uploads even if a later upload fails. Cargo rejects
 versions that already exist there. To rehearse the same versions again, start a
-registry with a fresh data directory and a different index URL so Cargo uses a
-fresh cache for those versions. Set Kellnr's `--local-port` and `--origin-port`
-to the new port and update `registries.rehearsal.index` accordingly.
+registry with a fresh data directory. Rehearsal publishes share a temporary Cargo
+home for the run and use the configured Cargo settings and credentials. You can
+reuse the registry URL. For a consumer build that previously fetched those
+versions, use a fresh Cargo cache or a different index URL.
 
 To include the publish-and-consume journey test against your running registry,
 set `CARGO_REGISTRIES_REHEARSAL_INDEX` to its sparse index URL and

@@ -1,5 +1,5 @@
 use std::{
-    env, fs,
+    env, fs, io,
     net::IpAddr,
     path::{Path, PathBuf},
     process::Command,
@@ -8,9 +8,63 @@ use std::{
 
 use anyhow::{bail, Context as _};
 use reqwest::Url;
-use toml_edit::{table, value, DocumentMut, InlineTable};
+use toml_edit::{table, value, Array, DocumentMut, InlineTable};
 
 use super::cargo;
+
+pub(super) struct CargoHome {
+    path: PathBuf,
+    legacy_config: Option<PathBuf>,
+}
+
+impl CargoHome {
+    pub(super) fn new(path: PathBuf) -> anyhow::Result<Self> {
+        // A new server at the same URL can serve different archives for the same versions.
+        fs::create_dir(&path).context("Could not create a Cargo home for the rehearsal")?;
+        let mut home = Self {
+            path,
+            legacy_config: None,
+        };
+        let Some(original) = cargo::home(&env::current_dir()?) else {
+            return Ok(home);
+        };
+
+        let legacy = original.join("config");
+        let config = original.join("config.toml");
+        if legacy.try_exists()? {
+            // Cargo's include key only accepts .toml files.
+            home.legacy_config = Some(legacy);
+        } else if config.try_exists()? {
+            // Load settings at their original location so Cargo resolves relative paths correctly.
+            let mut include = Array::new();
+            include.push(config.to_str().context("Cargo configuration path must be UTF-8")?);
+            let mut inherited = DocumentMut::new();
+            inherited["include"] = value(include);
+            fs::write(home.path.join("config.toml"), inherited.to_string())?;
+        }
+
+        for name in ["credentials", "credentials.toml"] {
+            let source = original.join(name);
+            let mut credentials = match fs::File::open(&source) {
+                Ok(file) => file,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err).with_context(|| format!("Could not open {}", source.display())),
+            };
+            let mut private_copy = tempfile::NamedTempFile::new_in(&home.path)?;
+            io::copy(&mut credentials, &mut private_copy).context("Could not copy Cargo credentials for rehearsal")?;
+            private_copy.persist(home.path.join(name))?;
+            break;
+        }
+        Ok(home)
+    }
+
+    pub(super) fn configure(&self, command: &mut Command) {
+        command.env("CARGO_HOME", &self.path);
+        if let Some(config) = &self.legacy_config {
+            command.arg("--config").arg(config);
+        }
+    }
+}
 
 pub(super) fn registry_config(name: &str) -> anyhow::Result<DocumentMut> {
     if name == "crates-io"
